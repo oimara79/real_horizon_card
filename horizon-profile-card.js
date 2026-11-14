@@ -102,8 +102,14 @@ function parseCsv(csv) {
       const header = columns.map((column) => column.trim().toLowerCase());
       if (
         header.length === 2 &&
-        ["azimuth", "azimut"].includes(header[0]) &&
-        ["height", "hight", "elevation", "altitude"].includes(header[1])
+        ["azimuth", "azimut", "azimuth_deg"].includes(header[0]) &&
+        [
+          "height",
+          "hight",
+          "elevation",
+          "altitude",
+          "horizon_elevation_deg",
+        ].includes(header[1])
       ) {
         return;
       }
@@ -130,6 +136,13 @@ function parseCsv(csv) {
   }
 
   return points.sort((a, b) => a.azimuth - b.azimuth);
+}
+
+function parseProfileCsv(profileCsv) {
+  if (typeof profileCsv !== "string" || !profileCsv.trim()) {
+    throw new Error("Horizon Profile Card: generated profile is missing or empty.");
+  }
+  return parseCsv(profileCsv);
 }
 
 function interpolateAt(points, azimuth) {
@@ -368,6 +381,10 @@ class HorizonProfileCard extends HTMLElement {
     return parseCsv(csv);
   }
 
+  static parseProfileCsv(profileCsv) {
+    return parseProfileCsv(profileCsv);
+  }
+
   static clipToAzimuthRange(points) {
     return clipToAzimuthRange(points);
   }
@@ -414,7 +431,17 @@ class HorizonProfileCard extends HTMLElement {
       throw new Error("Horizon Profile Card: card configuration is required.");
     }
 
-    this._points = parseCsv(config.csv);
+    this._csvPoints = config.csv === undefined ? null : parseCsv(config.csv);
+    this._points = this._csvPoints;
+    this._profileEntity = this._csvPoints
+      ? null
+      : typeof config.entity === "string" && config.entity.trim()
+        ? config.entity.trim()
+        : "sensor.horizon_profile";
+    this._profileStatus = this._csvPoints
+      ? null
+      : `Waiting for ${this._profileEntity} to provide a generated horizon profile.`;
+    this._profileSignature = null;
     this._title = typeof config.title === "string" ? config.title : "Horizon Profile";
     this._sunStyles = parseSunStyles(config.sun_curve);
     this._horizonStyle = parseHorizonStyle(config.horizon_curve);
@@ -424,6 +451,7 @@ class HorizonProfileCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    this.updateHorizonData();
     this.updateSolarData();
   }
 
@@ -437,6 +465,61 @@ class HorizonProfileCard extends HTMLElement {
     if (this._sunTimer) {
       clearInterval(this._sunTimer);
       this._sunTimer = null;
+    }
+  }
+
+  updateHorizonData() {
+    if (this._csvPoints || !this._profileEntity || !this._hass) return;
+
+    const state = this._hass.states[this._profileEntity];
+    if (!state) {
+      const status = `Waiting for ${this._profileEntity}. Ensure the Horizon Profile integration is installed and check Home Assistant logs if generation does not finish.`;
+      if (this._profileStatus !== status || this._points) {
+        this._points = null;
+        this._profileStatus = status;
+        this._profileSignature = null;
+        this.render();
+      }
+      return;
+    }
+
+    if (state.state === "unavailable" || state.state === "unknown") {
+      const status = `${this._profileEntity} is ${state.state}. Check Home Assistant logs for profile generation errors.`;
+      if (this._profileStatus !== status || this._points) {
+        this._points = null;
+        this._profileStatus = status;
+        this._profileSignature = null;
+        this.render();
+      }
+      return;
+    }
+
+    const profileCsv = state.attributes && state.attributes.profile_csv;
+    if (typeof profileCsv !== "string") {
+      const status = `${this._profileEntity} does not provide a profile_csv attribute.`;
+      if (this._profileStatus !== status || this._points) {
+        this._points = null;
+        this._profileStatus = status;
+        this._profileSignature = null;
+        this.render();
+      }
+      return;
+    }
+
+    const signature = `${state.state}|${profileCsv}`;
+    if (signature === this._profileSignature) return;
+
+    try {
+      this._points = parseProfileCsv(profileCsv);
+      this._profileStatus = null;
+      this._profileSignature = signature;
+      this.render();
+    } catch (error) {
+      this._points = null;
+      this._profileStatus = error.message;
+      this._profileSignature = signature;
+      console.error(error);
+      this.render();
     }
   }
 
@@ -485,8 +568,6 @@ class HorizonProfileCard extends HTMLElement {
   }
 
   render() {
-    if (!this._points) return;
-
     const style = document.createElement("style");
     style.textContent = `
       :host { display: block; }
@@ -499,12 +580,21 @@ class HorizonProfileCard extends HTMLElement {
       .sun-path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
       .current-sun { stroke: var(--card-background-color, #fff); stroke-width: 2; }
       .empty { fill: var(--secondary-text-color, #666); font: 14px sans-serif; }
+      .status { color: var(--secondary-text-color, #666); font: 14px sans-serif; }
     `;
 
     const card = document.createElement("ha-card");
     const heading = document.createElement("h2");
     heading.textContent = this._title;
-    card.append(heading, this.createChart());
+    card.append(heading);
+    if (this._points) {
+      card.append(this.createChart());
+    } else {
+      const status = document.createElement("p");
+      status.className = "status";
+      status.textContent = this._profileStatus || "Waiting for horizon profile data.";
+      card.append(status);
+    }
     this.shadowRoot.replaceChildren(style, card);
   }
 

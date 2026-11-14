@@ -22,6 +22,24 @@ csv: |
   270,4
 ```
 
+If you want the profile generated from Copernicus elevation data instead, leave out `csv` and use the generated sensor entity:
+
+```yaml
+type: custom:horizon-profile-card
+title: Horizon
+entity: sensor.horizon_profile
+```
+
+Install the companion integration once:
+
+1. Copy `custom_components/horizon_profile` into `config/custom_components/horizon_profile`.
+2. Restart Home Assistant.
+3. Go to **Settings → Devices & services → Add integration**, search for **Horizon Profile**, and add it.
+
+On its first setup, the integration generates the profile using Home Assistant's configured coordinates and a default 0.2° azimuth step (1,800 measurements around the horizon), then saves it in Home Assistant's persistent `.storage` directory. Later restarts and dashboard reloads read the saved profile rather than downloading Copernicus data again. If the Home Assistant coordinates or generator settings change, the integration regenerates the profile on its next setup. The integration uses Home Assistant's managed Python dependencies (`numpy`, `scipy`, `rasterio`, and `pyproj`) and needs internet access to fetch the public Copernicus DEM tiles the first time.
+
+When `csv` is present in the card YAML, that data takes precedence over the generated profile and the `entity` option is ignored. You do not need to install the integration for a card with inline CSV.
+
 Optionally customize the two sun-curve styles:
 
 ```yaml
@@ -40,7 +58,7 @@ sun_curve:
     line_width: 2.5
 ```
 
-`csv` is inline CSV text with two numeric columns: azimuth in degrees (0–360) and horizon height in degrees (-90–90). The header row is optional; accepted header names include `azimuth` or `azimut` and `height`, `hight`, `elevation`, or `altitude`. Blank lines are ignored. Measurements are sorted by azimuth, and rows outside 90°–270° are not plotted. If measurements bracket either plot boundary, the card interpolates a point at that boundary.
+`csv` is inline CSV text with two numeric columns: azimuth in degrees (0–360) and horizon height in degrees (-90–90). The header row is optional; accepted headers include the generator's `azimuth_deg,horizon_elevation_deg`, as well as `azimuth` or `azimut` and `height`, `hight`, `elevation`, or `altitude`. Blank lines are ignored. Measurements are sorted by azimuth, and rows outside 90°–270° are not plotted. If measurements bracket either plot boundary, the card interpolates a point at that boundary.
 
 The chart omits both axes; vertical gridlines remain as azimuth position guides. It scales vertically to fit the horizon measurements and sun path. A valid CSV with no measurements in the displayed azimuth range shows an empty-state message.
 

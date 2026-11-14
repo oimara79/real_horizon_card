@@ -53,6 +53,57 @@ test("parses headered or headerless CSV and sorts measurements", () => {
     { azimuth: 90, height: 5 },
     { azimuth: 180, height: 12 },
   ]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Card.parseCsv(
+      "azimuth_deg,horizon_elevation_deg\n90,5\n180,12",
+    ))),
+    [
+      { azimuth: 90, height: 5 },
+      { azimuth: 180, height: 12 },
+    ],
+  );
+});
+
+test("uses generated profile entity when CSV is omitted", () => {
+  const card = new Card();
+  card.setConfig({ title: "Generated horizon" });
+  assert.equal(card._profileEntity, "sensor.horizon_profile");
+  assert.equal(card._points, null);
+
+  card.hass = {
+    config: {},
+    states: {
+      "sensor.horizon_profile": {
+        state: "ready",
+        attributes: { profile_csv: "azimuth,height\n90,5\n180,12\n270,7" },
+      },
+    },
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(card._points)), [
+    { azimuth: 90, height: 5 },
+    { azimuth: 180, height: 12 },
+    { azimuth: 270, height: 7 },
+  ]);
+});
+
+test("inline CSV takes precedence over a generated profile entity", () => {
+  const card = new Card();
+  card.setConfig({ csv: "90,5\n180,12", entity: "sensor.other_profile" });
+  card.hass = {
+    config: {},
+    states: {
+      "sensor.other_profile": {
+        state: "ready",
+        attributes: { profile_csv: "90,50\n180,60" },
+      },
+    },
+  };
+
+  assert.equal(card._profileEntity, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(card._points)), [
+    { azimuth: 90, height: 5 },
+    { azimuth: 180, height: 12 },
+  ]);
 });
 
 test("interpolates the plot boundaries and excludes out-of-range points", () => {
