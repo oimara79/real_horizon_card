@@ -420,6 +420,7 @@ function generateSolarPath(timestamp, latitude, longitude, timeZone) {
 
   for (let time = range.start; time <= range.end; time += 2 * 60 * 1000) {
     const position = solarPosition(time, latitude, longitude);
+    position.timestamp = time;
     if (
       previousPosition &&
       (previousPosition.elevation > 0 || position.elevation > 0)
@@ -444,6 +445,9 @@ function generateSolarPath(timestamp, latitude, longitude, timeZone) {
           previousPosition.azimuth +
           (position.azimuth - previousPosition.azimuth) * ratio,
         elevation: 0,
+        timestamp:
+          previousPosition.timestamp +
+          (time - previousPosition.timestamp) * ratio,
       }];
     }
 
@@ -463,6 +467,9 @@ function generateSolarPath(timestamp, latitude, longitude, timeZone) {
           previousPosition.azimuth +
           (position.azimuth - previousPosition.azimuth) * ratio,
         elevation: 0,
+        timestamp:
+          previousPosition.timestamp +
+          (time - previousPosition.timestamp) * ratio,
       });
       finishSegment();
     }
@@ -547,6 +554,85 @@ function classifySolarSegments(solarSegments, horizonPoints) {
   return styledSegments;
 }
 
+function findSunHorizonEvents(solarSegments, horizonPoints) {
+  let sunrise = null;
+  let sunset = null;
+  const getDifference = (point) => {
+    const horizon = interpolateCyclicAt(horizonPoints, point.azimuth);
+    return horizon ? point.elevation - horizon.height : null;
+  };
+  const addEvent = (type, point) => {
+    if (!Number.isFinite(point.timestamp)) return;
+    const event = { type, ...point };
+    if (
+      type === "sunrise" &&
+      (!sunrise || event.timestamp < sunrise.timestamp)
+    ) {
+      sunrise = event;
+    }
+    if (
+      type === "sunset" &&
+      (!sunset || event.timestamp > sunset.timestamp)
+    ) {
+      sunset = event;
+    }
+  };
+
+  solarSegments.forEach((segment) => {
+    if (segment.length < 2) return;
+
+    const firstDifference = getDifference(segment[0]);
+    if (
+      firstDifference !== null &&
+      Math.abs(firstDifference) < 1e-8 &&
+      Math.abs(segment[0].elevation) < 1e-8
+    ) {
+      addEvent("sunrise", segment[0]);
+    }
+
+    for (let index = 1; index < segment.length; index += 1) {
+      const previous = segment[index - 1];
+      const point = segment[index];
+      const previousDifference = getDifference(previous);
+      const difference = getDifference(point);
+      if (previousDifference === null || difference === null) continue;
+
+      const isRising = previousDifference < 0 && difference >= 0;
+      const isSetting = previousDifference >= 0 && difference < 0;
+      if (!isRising && !isSetting) continue;
+
+      const ratio = previousDifference / (previousDifference - difference);
+      addEvent(isRising ? "sunrise" : "sunset", {
+        azimuth: previous.azimuth + (point.azimuth - previous.azimuth) * ratio,
+        elevation: previous.elevation + (point.elevation - previous.elevation) * ratio,
+        timestamp:
+          previous.timestamp + (point.timestamp - previous.timestamp) * ratio,
+      });
+    }
+
+    const last = segment[segment.length - 1];
+    const lastDifference = getDifference(last);
+    if (
+      lastDifference !== null &&
+      Math.abs(lastDifference) < 1e-8 &&
+      Math.abs(last.elevation) < 1e-8
+    ) {
+      addEvent("sunset", last);
+    }
+  });
+
+  return [sunrise, sunset].filter(Boolean);
+}
+
+function formatSunEventTime(timestamp, timeZone) {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(timestamp));
+}
+
 function svgElement(name, attributes = {}) {
   const element = document.createElementNS(SVG_NS, name);
   Object.entries(attributes).forEach(([key, value]) => element.setAttribute(key, String(value)));
@@ -626,6 +712,14 @@ class HorizonProfileCard extends HTMLElement {
 
   static classifySolarSegments(solarSegments, horizonPoints) {
     return classifySolarSegments(solarSegments, horizonPoints);
+  }
+
+  static findSunHorizonEvents(solarSegments, horizonPoints) {
+    return findSunHorizonEvents(solarSegments, horizonPoints);
+  }
+
+  static formatSunEventTime(timestamp, timeZone) {
+    return formatSunEventTime(timestamp, timeZone);
   }
 
   constructor() {
@@ -823,6 +917,7 @@ class HorizonProfileCard extends HTMLElement {
       .current-sun { stroke: var(--card-background-color, #fff); stroke-width: 2; }
       .empty { fill: var(--secondary-text-color, #666); font: 14px sans-serif; }
       .status { color: var(--secondary-text-color, #666); font: 14px sans-serif; }
+      .sun-event-label { fill: var(--primary-text-color, #222); font: 600 16px sans-serif; paint-order: stroke; stroke: var(--card-background-color, #fff); stroke-linejoin: round; stroke-width: 3px; }
       .time-controls { align-items: end; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
       .time-controls label { color: var(--secondary-text-color, #666); display: grid; font-size: 12px; gap: 4px; }
       .time-controls input { background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #888); border-radius: 4px; color: var(--primary-text-color); font: inherit; padding: 6px; }
@@ -880,7 +975,7 @@ class HorizonProfileCard extends HTMLElement {
 
   createChart() {
     const width = 720;
-    const height = 320;
+    const height = 340;
     const plot = { left: 24, right: 700, top: 24, bottom: 300 };
     const range = this._azimuthRange || getAzimuthRange(this._solarSegments || []);
     const points = clipToAzimuthRange(this._points, range.min, range.max);
@@ -899,6 +994,7 @@ class HorizonProfileCard extends HTMLElement {
       plot.left + ((azimuth - range.min) / (range.max - range.min)) * (plot.right - plot.left);
     const y = (value) =>
       plot.bottom - ((value - minHeight) / (maxHeight - minHeight)) * (plot.bottom - plot.top);
+    const zeroLine = y(0);
 
     const svg = svgElement("svg", {
       viewBox: `0 0 ${width} ${height}`,
@@ -916,9 +1012,9 @@ class HorizonProfileCard extends HTMLElement {
 
     if (points.length > 1) {
       const fillPath = [
-        `M${x(points[0].azimuth)},${plot.bottom}`,
+        `M${x(points[0].azimuth)},${zeroLine}`,
         ...points.map((point) => `L${x(point.azimuth)},${y(point.height)}`),
-        `L${x(points[points.length - 1].azimuth)},${plot.bottom} Z`,
+        `L${x(points[points.length - 1].azimuth)},${zeroLine} Z`,
       ].join(" ");
       svg.append(
         svgElement("path", {
@@ -1014,6 +1110,18 @@ class HorizonProfileCard extends HTMLElement {
       message.textContent = `No measurements between ${Math.floor(range.min)}° and ${Math.ceil(range.max)}°.`;
       svg.append(message);
     }
+
+    findSunHorizonEvents(this._solarSegments || [], this._points || []).forEach((event) => {
+      const eventX = x(event.azimuth);
+      const label = svgElement("text", {
+        x: eventX,
+        y: Math.min(height - 8, zeroLine + 18),
+        class: "sun-event-label",
+        "text-anchor": "middle",
+      });
+      label.textContent = formatSunEventTime(event.timestamp, getTimeZone(this._hass));
+      svg.append(label);
+    });
 
     return svg;
   }

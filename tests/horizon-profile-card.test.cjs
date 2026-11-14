@@ -360,6 +360,33 @@ test("splits sun-path segments when they cross the CSV horizon profile", () => {
   assert.equal(styled[1].points[styled[1].points.length - 1].elevation, 5);
 });
 
+test("selects the earliest sunrise and latest sunset when the sun crosses repeatedly", () => {
+  const start = Date.parse("2024-06-21T00:00:00Z");
+  const solarSegments = [[
+    { azimuth: 100, elevation: 3, timestamp: start },
+    { azimuth: 110, elevation: 7, timestamp: start + 10 * 60000 },
+    { azimuth: 120, elevation: 3, timestamp: start + 20 * 60000 },
+    { azimuth: 130, elevation: 7, timestamp: start + 30 * 60000 },
+    { azimuth: 140, elevation: 3, timestamp: start + 40 * 60000 },
+  ]];
+  const events = Card.findSunHorizonEvents(
+    solarSegments,
+    [{ azimuth: 90, height: 5 }, { azimuth: 150, height: 5 }],
+  );
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(events.map(({ type, timestamp }) => ({ type, timestamp })))),
+    [
+      { type: "sunrise", timestamp: start + 5 * 60000 },
+      { type: "sunset", timestamp: start + 35 * 60000 },
+    ],
+  );
+  assert.equal(
+    Card.formatSunEventTime(Date.parse("2024-06-21T10:15:00Z"), "America/New_York"),
+    "06:15",
+  );
+});
+
 test("renders below and above profile segments with their configured SVG styles", () => {
   const card = new Card();
   card.setConfig({
@@ -372,13 +399,22 @@ test("renders below and above profile segments with their configured SVG styles"
     },
   });
   card._solarSegments = [[
-    { azimuth: 100, elevation: 2 },
-    { azimuth: 120, elevation: 8 },
-    { azimuth: 140, elevation: 2 },
+    { azimuth: 100, elevation: 2, timestamp: Date.parse("2024-06-01T10:00:00Z") },
+    { azimuth: 120, elevation: 8, timestamp: Date.parse("2024-06-01T10:10:00Z") },
+    { azimuth: 140, elevation: 2, timestamp: Date.parse("2024-06-01T10:20:00Z") },
   ]];
   card._currentSunPosition = { azimuth: 120, elevation: 25 };
+  card._hass = { config: { time_zone: "UTC" } };
 
   const chartElements = card.createChart().children;
+  const eventLabels = chartElements.filter(
+    (element) => element.attributes.class === "sun-event-label",
+  );
+  assert.deepEqual(eventLabels.map((element) => element.textContent), ["10:05", "10:15"]);
+  assert.ok(eventLabels.every((element) => element.attributes["text-anchor"] === "middle"));
+  assert.ok(eventLabels.every((element) => Number(element.attributes.y) > 300));
+  assert.ok(Math.abs(Number(eventLabels[0].attributes.x) - (24 + (20 / 180) * 676)) < 0.001);
+  assert.match(card.shadowRoot.children[0].textContent, /font: 600 16px sans-serif/);
   const paths = chartElements.filter(
     (element) => element.name === "path" && element.attributes.class === "sun-path",
   );
