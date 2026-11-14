@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "..", "horizon-profile-card.js"), "utf8");
+const source = fs.readFileSync(path.join(__dirname, "..", "true-horizon-profile-card.js"), "utf8");
 let Card;
 class MockElement {
   constructor(name) {

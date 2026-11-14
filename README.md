@@ -4,8 +4,8 @@ A dependency-free custom Lovelace card that plots the horizon profile and the su
 
 ## Install
 
-1. Copy `horizon-profile-card.js` into your Home Assistant `config/www` directory.
-2. Add it as a Lovelace JavaScript module resource, using `/local/horizon-profile-card.js`.
+1. Copy `true-horizon-profile-card.js` into your Home Assistant `config/www` directory.
+2. Add it as a Lovelace JavaScript module resource, using `/local/true-horizon-profile-card.js`.
 3. Add a **Manual** card and paste a configuration like this:
 
 ```yaml
