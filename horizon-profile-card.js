@@ -65,6 +65,14 @@ function parseHorizonStyle(config) {
   return parseLineStyle(config, fallback, "horizon_curve");
 }
 
+function parseHorizonFill(value) {
+  if (value === undefined) return "#666";
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error("Horizon Profile Card: 'horizon_fill' must be a non-empty color string.");
+  }
+  return value.trim();
+}
+
 function parseCurrentDateTime(value) {
   if (value === undefined) return null;
   if (
@@ -81,6 +89,58 @@ function parseCurrentDateTime(value) {
     throw new Error("Horizon Profile Card: 'current_datetime' is not a valid date-time.");
   }
   return timestamp;
+}
+
+function parseLocalDateTime(value, timeZone) {
+  const match =
+    typeof value === "string" &&
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) {
+    throw new Error("Horizon Profile Card: choose a valid local date and time.");
+  }
+
+  const [, year, month, day, hour, minute, second = "0"] = match;
+  const parts = {
+    year: Number(year),
+    month: Number(month),
+    day: Number(day),
+    hour: Number(hour),
+    minute: Number(minute),
+    second: Number(second),
+  };
+  const normalized = new Date(Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second,
+  ));
+  if (
+    normalized.getUTCFullYear() !== parts.year ||
+    normalized.getUTCMonth() + 1 !== parts.month ||
+    normalized.getUTCDate() !== parts.day ||
+    parts.hour > 23 ||
+    parts.minute > 59 ||
+    parts.second > 59
+  ) {
+    throw new Error("Horizon Profile Card: choose a valid local date and time.");
+  }
+
+  return localDateTimeTimestamp(
+    parts.year,
+    parts.month,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second,
+    timeZone,
+  );
+}
+
+function formatLocalDateTime(timestamp, timeZone) {
+  const local = getLocalDateTime(timestamp, timeZone);
+  return `${local.year}-${String(local.month).padStart(2, "0")}-${String(local.day).padStart(2, "0")}T${String(local.hour).padStart(2, "0")}:${String(local.minute).padStart(2, "0")}`;
 }
 
 function parseCsv(csv) {
@@ -159,16 +219,63 @@ function interpolateAt(points, azimuth) {
   return { azimuth, height: before.height + ratio * (after.height - before.height) };
 }
 
-function clipToAzimuthRange(points) {
-  const visible = points.filter(
-    (point) => point.azimuth >= MIN_AZIMUTH && point.azimuth <= MAX_AZIMUTH,
+function interpolateCyclicAt(points, azimuth) {
+  if (!points.length) return null;
+
+  const normalized = ((azimuth % 360) + 360) % 360;
+  const exact = points.find((point) => point.azimuth === normalized);
+  if (exact) return { azimuth, height: exact.height };
+
+  const before = points.findLast
+    ? points.findLast((point) => point.azimuth < normalized)
+    : [...points].reverse().find((point) => point.azimuth < normalized);
+  const after = points.find((point) => point.azimuth > normalized);
+  if (before && after) {
+    const ratio = (normalized - before.azimuth) / (after.azimuth - before.azimuth);
+    return { azimuth, height: before.height + ratio * (after.height - before.height) };
+  }
+
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (first.azimuth > 1 || last.azimuth < 359) return null;
+
+  const left = before || { azimuth: last.azimuth - 360, height: last.height };
+  const right = after || { azimuth: first.azimuth + 360, height: first.height };
+  const adjustedAzimuth = before ? normalized : normalized + 360;
+  const ratio = (adjustedAzimuth - left.azimuth) / (right.azimuth - left.azimuth);
+  return { azimuth, height: left.height + ratio * (right.height - left.height) };
+}
+
+function clipToAzimuthRange(
+  points,
+  minAzimuth = MIN_AZIMUTH,
+  maxAzimuth = MAX_AZIMUTH,
+) {
+  const expanded = [];
+  points.forEach((point) => {
+    [-360, 0, 360].forEach((offset) => {
+      const azimuth = point.azimuth + offset;
+      if (azimuth >= minAzimuth - 360 && azimuth <= maxAzimuth + 360) {
+        expanded.push({ azimuth, height: point.height });
+      }
+    });
+  });
+  expanded.sort((a, b) => a.azimuth - b.azimuth);
+
+  const unique = expanded.filter(
+    (point, index) => index === 0 || point.azimuth !== expanded[index - 1].azimuth,
   );
-  const start = interpolateAt(points, MIN_AZIMUTH);
-  const end = interpolateAt(points, MAX_AZIMUTH);
+  const visible = unique.filter(
+    (point) => point.azimuth >= minAzimuth && point.azimuth <= maxAzimuth,
+  );
+  const start = interpolateAt(unique, minAzimuth);
+  const end = interpolateAt(unique, maxAzimuth);
   const result = [];
 
   if (start) result.push(start);
-  result.push(...visible.filter((point) => point.azimuth > MIN_AZIMUTH && point.azimuth < MAX_AZIMUTH));
+  result.push(...visible.filter(
+    (point) => point.azimuth > minAzimuth && point.azimuth < maxAzimuth,
+  ));
   if (end) result.push(end);
 
   if (!result.length && visible.length) result.push(...visible);
@@ -195,10 +302,14 @@ function getLocalDateTime(timestamp, timeZone) {
 }
 
 function localMidnightTimestamp(year, month, day, timeZone) {
-  const desired = Date.UTC(year, month - 1, day);
+  return localDateTimeTimestamp(year, month, day, 0, 0, 0, timeZone);
+}
+
+function localDateTimeTimestamp(year, month, day, hour, minute, second, timeZone) {
+  const desired = Date.UTC(year, month - 1, day, hour, minute, second);
   let timestamp = desired;
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
     const local = getLocalDateTime(timestamp, timeZone);
     const actual = Date.UTC(
       local.year,
@@ -209,10 +320,23 @@ function localMidnightTimestamp(year, month, day, timeZone) {
       local.second,
     );
     const adjustment = desired - actual;
+    if (adjustment === 0) return timestamp;
     timestamp += adjustment;
-    if (adjustment === 0) break;
   }
 
+  const local = getLocalDateTime(timestamp, timeZone);
+  if (
+    local.year !== year ||
+    local.month !== month ||
+    local.day !== day ||
+    local.hour !== hour ||
+    local.minute !== minute ||
+    local.second !== second
+  ) {
+    throw new Error(
+      "Horizon Profile Card: that local time does not exist in Home Assistant's time zone.",
+    );
+  }
   return timestamp;
 }
 
@@ -280,20 +404,14 @@ function solarPosition(timestamp, latitude, longitude) {
 
 function getVisibleSunPosition(timestamp, latitude, longitude) {
   const position = solarPosition(timestamp, latitude, longitude);
-  if (
-    position.elevation <= 0 ||
-    position.azimuth < MIN_AZIMUTH ||
-    position.azimuth > MAX_AZIMUTH
-  ) {
-    return null;
-  }
-  return position;
+  return position.elevation > 0 ? position : null;
 }
 
 function generateSolarPath(timestamp, latitude, longitude, timeZone) {
   const range = getLocalDayRange(timestamp, timeZone);
   const segments = [];
   let segment = [];
+  let previousPosition = null;
 
   const finishSegment = () => {
     if (segment.length > 1) segments.push(segment);
@@ -302,31 +420,90 @@ function generateSolarPath(timestamp, latitude, longitude, timeZone) {
 
   for (let time = range.start; time <= range.end; time += 2 * 60 * 1000) {
     const position = solarPosition(time, latitude, longitude);
-    const visible =
-      position.elevation > 0 &&
-      position.azimuth >= MIN_AZIMUTH &&
-      position.azimuth <= MAX_AZIMUTH;
+    if (
+      previousPosition &&
+      (previousPosition.elevation > 0 || position.elevation > 0)
+    ) {
+      if (position.azimuth - previousPosition.azimuth > 180) {
+        position.azimuth -= 360;
+      } else if (position.azimuth - previousPosition.azimuth < -180) {
+        position.azimuth += 360;
+      }
+    }
 
-    if (!visible) {
-      finishSegment();
-      continue;
+    if (
+      previousPosition &&
+      previousPosition.elevation <= 0 &&
+      position.elevation > 0
+    ) {
+      const ratio =
+        previousPosition.elevation /
+        (previousPosition.elevation - position.elevation);
+      segment = [{
+        azimuth:
+          previousPosition.azimuth +
+          (position.azimuth - previousPosition.azimuth) * ratio,
+        elevation: 0,
+      }];
     }
 
     const previous = segment[segment.length - 1];
-    if (previous && Math.abs(position.azimuth - previous.azimuth) > 90) {
+    if (position.elevation > 0 && previous && Math.abs(position.azimuth - previous.azimuth) > 90) {
       finishSegment();
     }
-    segment.push(position);
+
+    if (position.elevation > 0) {
+      segment.push(position);
+    } else if (previousPosition && previousPosition.elevation > 0 && segment.length) {
+      const ratio =
+        previousPosition.elevation /
+        (previousPosition.elevation - position.elevation);
+      segment.push({
+        azimuth:
+          previousPosition.azimuth +
+          (position.azimuth - previousPosition.azimuth) * ratio,
+        elevation: 0,
+      });
+      finishSegment();
+    }
+    previousPosition = position;
   }
   finishSegment();
 
   return segments;
 }
 
+function getAzimuthRange(solarSegments) {
+  const solarPoints = solarSegments.flat();
+  if (!solarPoints.length) {
+    return { min: MIN_AZIMUTH, max: MAX_AZIMUTH };
+  }
+
+  const minSunAzimuth = Math.min(...solarPoints.map((point) => point.azimuth));
+  const maxSunAzimuth = Math.max(...solarPoints.map((point) => point.azimuth));
+  return {
+    min: Math.min(MIN_AZIMUTH, minSunAzimuth - 10),
+    max: Math.max(MAX_AZIMUTH, maxSunAzimuth + 10),
+  };
+}
+
+function unwrapAzimuth(azimuth, range) {
+  const candidates = [azimuth - 360, azimuth, azimuth + 360];
+  const visible = candidates.filter(
+    (candidate) => candidate >= range.min && candidate <= range.max,
+  );
+  if (!visible.length) return null;
+
+  const center = (range.min + range.max) / 2;
+  return visible.reduce((closest, candidate) =>
+    Math.abs(candidate - center) < Math.abs(closest - center) ? candidate : closest,
+  );
+}
+
 function classifySolarSegments(solarSegments, horizonPoints) {
   const styledSegments = [];
   const getState = (point) => {
-    const horizon = interpolateAt(horizonPoints, point.azimuth);
+    const horizon = interpolateCyclicAt(horizonPoints, point.azimuth);
     return !horizon || point.elevation >= horizon.height ? "above_horizon" : "below_horizon";
   };
 
@@ -344,8 +521,8 @@ function classifySolarSegments(solarSegments, horizonPoints) {
         continue;
       }
 
-      const previousHorizon = interpolateAt(horizonPoints, previous.azimuth);
-      const pointHorizon = interpolateAt(horizonPoints, point.azimuth);
+      const previousHorizon = interpolateCyclicAt(horizonPoints, previous.azimuth);
+      const pointHorizon = interpolateCyclicAt(horizonPoints, point.azimuth);
       let crossing = null;
       if (previousHorizon && pointHorizon) {
         const previousDifference = previous.elevation - previousHorizon.height;
@@ -376,6 +553,12 @@ function svgElement(name, attributes = {}) {
   return element;
 }
 
+function getTimeZone(hass) {
+  return hass && hass.config && hass.config.time_zone
+    ? hass.config.time_zone
+    : Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
 class HorizonProfileCard extends HTMLElement {
   static parseCsv(csv) {
     return parseCsv(csv);
@@ -385,8 +568,12 @@ class HorizonProfileCard extends HTMLElement {
     return parseProfileCsv(profileCsv);
   }
 
-  static clipToAzimuthRange(points) {
-    return clipToAzimuthRange(points);
+  static clipToAzimuthRange(
+    points,
+    minAzimuth = MIN_AZIMUTH,
+    maxAzimuth = MAX_AZIMUTH,
+  ) {
+    return clipToAzimuthRange(points, minAzimuth, maxAzimuth);
   }
 
   static getLocalDayRange(timestamp, timeZone) {
@@ -413,8 +600,28 @@ class HorizonProfileCard extends HTMLElement {
     return parseHorizonStyle(config);
   }
 
+  static parseHorizonFill(value) {
+    return parseHorizonFill(value);
+  }
+
   static parseCurrentDateTime(value) {
     return parseCurrentDateTime(value);
+  }
+
+  static parseLocalDateTime(value, timeZone) {
+    return parseLocalDateTime(value, timeZone);
+  }
+
+  static formatLocalDateTime(timestamp, timeZone) {
+    return formatLocalDateTime(timestamp, timeZone);
+  }
+
+  static getAzimuthRange(solarSegments) {
+    return getAzimuthRange(solarSegments);
+  }
+
+  static unwrapAzimuth(azimuth, range) {
+    return unwrapAzimuth(azimuth, range);
   }
 
   static classifySolarSegments(solarSegments, horizonPoints) {
@@ -445,7 +652,18 @@ class HorizonProfileCard extends HTMLElement {
     this._title = typeof config.title === "string" ? config.title : "Horizon Profile";
     this._sunStyles = parseSunStyles(config.sun_curve);
     this._horizonStyle = parseHorizonStyle(config.horizon_curve);
+    this._horizonFill = parseHorizonFill(config.horizon_fill);
+    if (
+      config.show_datetime_picker !== undefined &&
+      typeof config.show_datetime_picker !== "boolean"
+    ) {
+      throw new Error(
+        "Horizon Profile Card: 'show_datetime_picker' must be a boolean.",
+      );
+    }
+    this._showDateTimePicker = config.show_datetime_picker === true;
     this._currentTimestamp = parseCurrentDateTime(config.current_datetime);
+    this._dateTimeError = null;
     this.render();
   }
 
@@ -457,7 +675,10 @@ class HorizonProfileCard extends HTMLElement {
 
   connectedCallback() {
     if (this._sunTimer) return;
-    this._sunTimer = setInterval(() => this.updateSolarData(), 60 * 1000);
+    this._sunTimer = setInterval(() => {
+      if (this.shadowRoot.activeElement === this._dateTimeInput) return;
+      this.updateSolarData();
+    }, 60 * 1000);
     this.updateSolarData();
   }
 
@@ -466,6 +687,26 @@ class HorizonProfileCard extends HTMLElement {
       clearInterval(this._sunTimer);
       this._sunTimer = null;
     }
+  }
+
+  selectDateTime(value) {
+    try {
+      this._currentTimestamp = parseLocalDateTime(value, getTimeZone(this._hass));
+      this._currentMinute = null;
+      this._dateTimeError = null;
+      this.updateSolarData();
+    } catch (error) {
+      this._dateTimeError = error.message;
+      console.error(error);
+      this.render();
+    }
+  }
+
+  selectNow() {
+    this._currentTimestamp = null;
+    this._currentMinute = null;
+    this._dateTimeError = null;
+    this.updateSolarData();
   }
 
   updateHorizonData() {
@@ -557,10 +798,11 @@ class HorizonProfileCard extends HTMLElement {
     if (signature !== this._solarSignature) {
       this._solarSignature = signature;
       this._solarSegments = generateSolarPath(now, latitude, longitude, config.time_zone);
+      this._azimuthRange = getAzimuthRange(this._solarSegments);
     }
     this._currentMinute = currentMinute;
     this._currentSunPosition = getVisibleSunPosition(now, latitude, longitude);
-    if (this._points) this.render();
+    this.render();
   }
 
   getCardSize() {
@@ -581,12 +823,25 @@ class HorizonProfileCard extends HTMLElement {
       .current-sun { stroke: var(--card-background-color, #fff); stroke-width: 2; }
       .empty { fill: var(--secondary-text-color, #666); font: 14px sans-serif; }
       .status { color: var(--secondary-text-color, #666); font: 14px sans-serif; }
+      .time-controls { align-items: end; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+      .time-controls label { color: var(--secondary-text-color, #666); display: grid; font-size: 12px; gap: 4px; }
+      .time-controls input { background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #888); border-radius: 4px; color: var(--primary-text-color); font: inherit; padding: 6px; }
+      .time-controls button { background: var(--secondary-background-color, #eee); border: 0; border-radius: 4px; color: var(--primary-text-color); cursor: pointer; font: inherit; min-height: 34px; padding: 6px 12px; }
     `;
 
     const card = document.createElement("ha-card");
     const heading = document.createElement("h2");
     heading.textContent = this._title;
     card.append(heading);
+    if (this._showDateTimePicker) {
+      card.append(this.createTimeControls());
+    }
+    if (this._dateTimeError) {
+      const error = document.createElement("p");
+      error.className = "status";
+      error.textContent = this._dateTimeError;
+      card.append(error);
+    }
     if (this._points) {
       card.append(this.createChart());
     } else {
@@ -598,11 +853,37 @@ class HorizonProfileCard extends HTMLElement {
     this.shadowRoot.replaceChildren(style, card);
   }
 
+  createTimeControls() {
+    const controls = document.createElement("div");
+    controls.className = "time-controls";
+
+    const label = document.createElement("label");
+    label.textContent = "Sun date and time (Home Assistant time zone)";
+    const input = document.createElement("input");
+    input.type = "datetime-local";
+    input.setAttribute("aria-label", "Sun date and time (Home Assistant time zone)");
+    input.value = formatLocalDateTime(
+      this._currentTimestamp === null ? Date.now() : this._currentTimestamp,
+      getTimeZone(this._hass),
+    );
+    this._dateTimeInput = input;
+    input.addEventListener("change", () => this.selectDateTime(input.value));
+    label.append(input);
+
+    const nowButton = document.createElement("button");
+    nowButton.type = "button";
+    nowButton.textContent = "Now";
+    nowButton.addEventListener("click", () => this.selectNow());
+    controls.append(label, nowButton);
+    return controls;
+  }
+
   createChart() {
     const width = 720;
     const height = 320;
     const plot = { left: 24, right: 700, top: 24, bottom: 300 };
-    const points = clipToAzimuthRange(this._points);
+    const range = this._azimuthRange || getAzimuthRange(this._solarSegments || []);
+    const points = clipToAzimuthRange(this._points, range.min, range.max);
     const solarSegments = classifySolarSegments(this._solarSegments || [], this._points);
     const allHeights = points
       .map((point) => point.height)
@@ -615,21 +896,37 @@ class HorizonProfileCard extends HTMLElement {
     if (maxHeight > 0) maxHeight += padding;
 
     const x = (azimuth) =>
-      plot.left + ((azimuth - MIN_AZIMUTH) / (MAX_AZIMUTH - MIN_AZIMUTH)) * (plot.right - plot.left);
+      plot.left + ((azimuth - range.min) / (range.max - range.min)) * (plot.right - plot.left);
     const y = (value) =>
       plot.bottom - ((value - minHeight) / (maxHeight - minHeight)) * (plot.bottom - plot.top);
 
     const svg = svgElement("svg", {
       viewBox: `0 0 ${width} ${height}`,
       role: "img",
-      "aria-label": "Horizon height by azimuth from 90 to 270 degrees",
+      "aria-label": `Horizon height by azimuth from ${Math.floor(range.min)} to ${Math.ceil(range.max)} degrees`,
     });
 
-    for (let tick = 0; tick <= 6; tick += 1) {
-      const azimuth = MIN_AZIMUTH + tick * 30;
+    const firstTick = Math.ceil(range.min / 30) * 30;
+    for (let azimuth = firstTick; azimuth <= range.max; azimuth += 30) {
       const tickX = x(azimuth);
       svg.append(
         svgElement("line", { x1: tickX, y1: plot.top, x2: tickX, y2: plot.bottom, class: "grid" }),
+      );
+    }
+
+    if (points.length > 1) {
+      const fillPath = [
+        `M${x(points[0].azimuth)},${plot.bottom}`,
+        ...points.map((point) => `L${x(point.azimuth)},${y(point.height)}`),
+        `L${x(points[points.length - 1].azimuth)},${plot.bottom} Z`,
+      ].join(" ");
+      svg.append(
+        svgElement("path", {
+          d: fillPath,
+          class: "profile-fill",
+          fill: this._horizonFill,
+          stroke: "none",
+        }),
       );
     }
 
@@ -654,41 +951,44 @@ class HorizonProfileCard extends HTMLElement {
 
     if (this._currentSunPosition) {
       const { azimuth, elevation } = this._currentSunPosition;
-      const centerX = x(azimuth);
-      const centerY = y(elevation);
-      const sunColor = this._sunStyles.above_horizon.color;
-      const icon = svgElement("g", {
-        class: "current-sun",
-        transform: `translate(${centerX} ${centerY}) scale(2)`,
-        role: "img",
-        "aria-label": "Sun's current position",
-      });
-      const title = svgElement("title");
-      title.textContent = "Sun's current position";
-      icon.append(title);
-      for (let ray = 0; ray < 8; ray += 1) {
-        const angle = (ray * Math.PI) / 4;
+      const chartAzimuth = unwrapAzimuth(azimuth, range);
+      if (chartAzimuth !== null) {
+        const centerX = x(chartAzimuth);
+        const centerY = y(elevation);
+        const sunColor = this._sunStyles.above_horizon.color;
+        const icon = svgElement("g", {
+          class: "current-sun",
+          transform: `translate(${centerX} ${centerY}) scale(2)`,
+          role: "img",
+          "aria-label": "Sun's current position",
+        });
+        const title = svgElement("title");
+        title.textContent = "Sun's current position";
+        icon.append(title);
+        for (let ray = 0; ray < 8; ray += 1) {
+          const angle = (ray * Math.PI) / 4;
+          icon.append(
+            svgElement("line", {
+              x1: Math.cos(angle) * 7,
+              y1: Math.sin(angle) * 7,
+              x2: Math.cos(angle) * 10,
+              y2: Math.sin(angle) * 10,
+              stroke: sunColor,
+              "stroke-width": 2,
+              "stroke-linecap": "round",
+            }),
+          );
+        }
         icon.append(
-          svgElement("line", {
-            x1: Math.cos(angle) * 7,
-            y1: Math.sin(angle) * 7,
-            x2: Math.cos(angle) * 10,
-            y2: Math.sin(angle) * 10,
-            stroke: sunColor,
-            "stroke-width": 2,
-            "stroke-linecap": "round",
+          svgElement("circle", {
+            cx: 0,
+            cy: 0,
+            r: 6,
+            fill: sunColor,
           }),
         );
+        svg.append(icon);
       }
-      icon.append(
-        svgElement("circle", {
-          cx: 0,
-          cy: 0,
-          r: 6,
-          fill: sunColor,
-        }),
-      );
-      svg.append(icon);
     }
 
     if (points.length) {
@@ -711,7 +1011,7 @@ class HorizonProfileCard extends HTMLElement {
         class: "empty",
         "text-anchor": "middle",
       });
-      message.textContent = "No measurements between 90° and 270°.";
+      message.textContent = `No measurements between ${Math.floor(range.min)}° and ${Math.ceil(range.max)}°.`;
       svg.append(message);
     }
 
@@ -727,5 +1027,5 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: CARD_TYPE,
   name: "Horizon Profile Card",
-  description: "Plots horizon height against azimuth from 90° to 270°.",
+  description: "Plots the horizon profile and daily sun path.",
 });

@@ -11,6 +11,7 @@ class MockElement {
     this.name = name;
     this.attributes = {};
     this.children = [];
+    this.listeners = {};
   }
 
   setAttribute(name, value) {
@@ -23,6 +24,10 @@ class MockElement {
 
   replaceChildren(...children) {
     this.children = children;
+  }
+
+  addEventListener(name, callback) {
+    this.listeners[name] = callback;
   }
 }
 
@@ -118,6 +123,15 @@ test("interpolates the plot boundaries and excludes out-of-range points", () => 
   );
 });
 
+test("clips horizon data to an expanded azimuth range", () => {
+  const points = Card.parseCsv("0,0\n90,9\n180,18\n270,9\n360,0");
+  const clipped = Card.clipToAzimuthRange(points, 60, 300);
+  assert.equal(clipped[0].azimuth, 60);
+  assert.equal(clipped[clipped.length - 1].azimuth, 300);
+  assert.ok(clipped.some((point) => point.azimuth === 90));
+  assert.ok(clipped.some((point) => point.azimuth === 270));
+});
+
 test("rejects malformed rows and out-of-range measurements", () => {
   assert.throws(() => Card.parseCsv("90,5,extra"), /invalid CSV row 1/);
   assert.throws(() => Card.parseCsv("361,5"), /invalid azimuth/);
@@ -140,17 +154,37 @@ test("uses Home Assistant local-day boundaries across daylight saving time", () 
   assert.equal(range.end, Date.parse("2024-03-11T04:00:00Z"));
 });
 
-test("generates a daylight path within the displayed azimuth range", () => {
+test("expands the displayed azimuth range past summer sunrise and sunset", () => {
   const segments = Card.generateSolarPath(
-    Date.parse("2024-06-01T16:00:00Z"),
+    Date.parse("2024-06-21T16:00:00Z"),
     40.7,
     -74,
     "America/New_York",
   );
   const points = segments.flat();
   assert.ok(points.length > 10);
-  assert.ok(points.every((point) => point.elevation > 0));
-  assert.ok(points.every((point) => point.azimuth >= 90 && point.azimuth <= 270));
+  assert.ok(points.every((point) => point.elevation >= 0));
+  assert.equal(points[0].elevation, 0);
+  assert.equal(points[points.length - 1].elevation, 0);
+
+  const range = Card.getAzimuthRange(segments);
+  assert.ok(range.min < 90);
+  assert.ok(range.max > 270);
+  assert.ok(range.min <= points[0].azimuth - 10);
+  assert.ok(range.max >= points[points.length - 1].azimuth + 10);
+});
+
+test("keeps the default azimuth range when sunrise and sunset are inside it", () => {
+  const segments = Card.generateSolarPath(
+    Date.parse("2024-12-21T16:00:00Z"),
+    40.7,
+    -74,
+    "America/New_York",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Card.getAzimuthRange(segments))),
+    { min: 90, max: 270 },
+  );
 });
 
 test("provides configurable default and overridden sun-curve styles", () => {
@@ -191,6 +225,60 @@ test("parses an optional timezone-aware current date-time override", () => {
   assert.throws(
     () => Card.parseCurrentDateTime("2024-06-01T12:00:00"),
     /ISO 8601 date-time with a timezone/,
+  );
+});
+
+test("parses and formats the date-time picker in Home Assistant's time zone", () => {
+  const value = "2024-06-01T12:34";
+  const timestamp = Card.parseLocalDateTime(value, "America/New_York");
+  assert.equal(timestamp, Date.parse("2024-06-01T16:34:00Z"));
+  assert.equal(Card.formatLocalDateTime(timestamp, "America/New_York"), value);
+  assert.throws(
+    () => Card.parseLocalDateTime("2024-03-10T02:30", "America/New_York"),
+    /local time does not exist/,
+  );
+});
+
+test("date-time picker changes the selected time and Now returns to live time", () => {
+  const card = new Card();
+  card.setConfig({
+    csv: "90,5\n180,5\n270,5",
+    show_datetime_picker: true,
+  });
+  card.hass = {
+    config: {
+      latitude: 40.7,
+      longitude: -74,
+      time_zone: "America/New_York",
+    },
+    states: {},
+  };
+
+  const haCard = card.shadowRoot.children[1];
+  const controls = haCard.children[1];
+  const input = controls.children[0].children[0];
+  const nowButton = controls.children[1];
+  input.value = "2024-06-01T12:34";
+  input.listeners.change();
+  assert.equal(card._currentTimestamp, Date.parse("2024-06-01T16:34:00Z"));
+  assert.equal(
+    input.attributes["aria-label"],
+    "Sun date and time (Home Assistant time zone)",
+  );
+
+  nowButton.listeners.click();
+  assert.equal(card._currentTimestamp, null);
+});
+
+test("hides the date-time picker by default and rejects non-boolean config", () => {
+  const card = new Card();
+  card.setConfig({ csv: "90,5\n180,5\n270,5" });
+  assert.equal(card._showDateTimePicker, false);
+  assert.equal(card.shadowRoot.children[1].children.length, 2);
+
+  assert.throws(
+    () => card.setConfig({ csv: "90,5\n180,5", show_datetime_picker: "true" }),
+    /show_datetime_picker.*boolean/,
   );
 });
 
@@ -245,6 +333,12 @@ test("provides configurable horizon-curve style", () => {
   );
 });
 
+test("provides a default and configurable horizon fill color", () => {
+  assert.equal(Card.parseHorizonFill(), "#666");
+  assert.equal(Card.parseHorizonFill("#777777"), "#777777");
+  assert.throws(() => Card.parseHorizonFill(" "), /horizon_fill.*color string/);
+});
+
 test("splits sun-path segments when they cross the CSV horizon profile", () => {
   const styled = Card.classifySolarSegments(
     [[
@@ -271,6 +365,7 @@ test("renders below and above profile segments with their configured SVG styles"
   card.setConfig({
     csv: "90,5\n150,5\n270,5",
     horizon_curve: { color: "#654321", line_style: "dashed", line_width: 4 },
+    horizon_fill: "#777777",
     sun_curve: {
       below_horizon: { color: "#123456", line_style: "dashed", line_width: 4 },
       above_horizon: { color: "#abcdef", line_style: "solid", line_width: 3 },
@@ -302,6 +397,14 @@ test("renders below and above profile segments with their configured SVG styles"
   const horizon = chartElements.find(
     (element) => element.name === "path" && element.attributes.class === "profile",
   );
+  const horizonFill = chartElements.find(
+    (element) => element.name === "path" && element.attributes.class === "profile-fill",
+  );
+  assert.equal(horizonFill.attributes.fill, "#777777");
+  assert.equal(horizonFill.attributes.stroke, "none");
+  assert.match(horizonFill.attributes.d, /^M.+Z$/);
+  assert.ok(chartElements.indexOf(horizonFill) < chartElements.indexOf(paths[0]));
+  assert.ok(chartElements.indexOf(horizonFill) < chartElements.indexOf(horizon));
   assert.deepEqual(
     [
       horizon.attributes.stroke,
