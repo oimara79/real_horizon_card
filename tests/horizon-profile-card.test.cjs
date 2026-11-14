@@ -133,6 +133,46 @@ test("returns the current sun position only inside the visible daytime plot", ()
   assert.equal(Card.getVisibleSunPosition(night, 40.7, -74), null);
 });
 
+test("parses an optional timezone-aware current date-time override", () => {
+  const timestamp = Card.parseCurrentDateTime("2024-06-01T12:00:00-04:00");
+  assert.equal(timestamp, Date.parse("2024-06-01T16:00:00Z"));
+  assert.equal(Card.parseCurrentDateTime(undefined), null);
+  assert.throws(
+    () => Card.parseCurrentDateTime("2024-06-01T12:00:00"),
+    /ISO 8601 date-time with a timezone/,
+  );
+});
+
+test("uses the YAML date-time override for the sun marker and daily path", () => {
+  const card = new Card();
+  card.setConfig({
+    csv: "90,5\n180,5\n270,5",
+    current_datetime: "2024-06-01T12:00:00-04:00",
+  });
+  card.hass = {
+    config: {
+      latitude: 40.7,
+      longitude: -74,
+      time_zone: "America/New_York",
+    },
+  };
+
+  const timestamp = Date.parse("2024-06-01T16:00:00Z");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(card._currentSunPosition)),
+    JSON.parse(JSON.stringify(Card.getVisibleSunPosition(timestamp, 40.7, -74))),
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(card._solarSegments)),
+    JSON.parse(JSON.stringify(Card.generateSolarPath(
+      timestamp,
+      40.7,
+      -74,
+      "America/New_York",
+    ))),
+  );
+});
+
 test("provides configurable horizon-curve style", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(Card.parseHorizonStyle())), {
     color: "#444",
@@ -224,4 +264,12 @@ test("renders below and above profile segments with their configured SVG styles"
     (element) => element.name === "g" && element.attributes.class === "current-sun",
   );
   assert.equal(currentSun.attributes["aria-label"], "Sun's current position");
+  assert.match(currentSun.attributes.transform, /scale\(2\)$/);
+  assert.ok(!chartElements.some((element) => element.attributes.class === "axis"));
+  assert.ok(!chartElements.some(
+    (element) => element.name === "text" && element.textContent === "Azimuth",
+  ));
+  assert.ok(!chartElements.some(
+    (element) => element.name === "text" && /^\d+°$/.test(element.textContent),
+  ));
 });

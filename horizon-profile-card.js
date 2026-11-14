@@ -65,6 +65,24 @@ function parseHorizonStyle(config) {
   return parseLineStyle(config, fallback, "horizon_curve");
 }
 
+function parseCurrentDateTime(value) {
+  if (value === undefined) return null;
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)
+  ) {
+    throw new Error(
+      "Horizon Profile Card: 'current_datetime' must be an ISO 8601 date-time with a timezone, such as 2026-06-21T12:00:00-04:00.",
+    );
+  }
+
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) {
+    throw new Error("Horizon Profile Card: 'current_datetime' is not a valid date-time.");
+  }
+  return timestamp;
+}
+
 function parseCsv(csv) {
   if (typeof csv !== "string" || !csv.trim()) {
     throw new Error("Horizon Profile Card: 'csv' must contain azimuth,height rows.");
@@ -378,6 +396,10 @@ class HorizonProfileCard extends HTMLElement {
     return parseHorizonStyle(config);
   }
 
+  static parseCurrentDateTime(value) {
+    return parseCurrentDateTime(value);
+  }
+
   static classifySolarSegments(solarSegments, horizonPoints) {
     return classifySolarSegments(solarSegments, horizonPoints);
   }
@@ -396,6 +418,7 @@ class HorizonProfileCard extends HTMLElement {
     this._title = typeof config.title === "string" ? config.title : "Horizon Profile";
     this._sunStyles = parseSunStyles(config.sun_curve);
     this._horizonStyle = parseHorizonStyle(config.horizon_curve);
+    this._currentTimestamp = parseCurrentDateTime(config.current_datetime);
     this.render();
   }
 
@@ -442,7 +465,7 @@ class HorizonProfileCard extends HTMLElement {
       return;
     }
 
-    const now = Date.now();
+    const now = this._currentTimestamp === null ? Date.now() : this._currentTimestamp;
     const localDate = getLocalDayRange(now, config.time_zone).date;
     const signature = `${latitude}|${longitude}|${config.time_zone}|${localDate}`;
     const currentMinute = Math.floor(now / 60000);
@@ -471,7 +494,6 @@ class HorizonProfileCard extends HTMLElement {
       h2 { color: var(--primary-text-color); font-size: 1.2em; font-weight: 500; margin: 0 0 8px; }
       svg { display: block; height: auto; overflow: visible; width: 100%; }
       .grid { stroke: var(--divider-color, #888); stroke-dasharray: 2 4; stroke-width: 1; }
-      .axis { stroke: var(--secondary-text-color, #666); stroke-width: 1; }
       .label { fill: var(--secondary-text-color, #666); font: 12px sans-serif; }
       .profile { fill: none; stroke-linecap: round; stroke-linejoin: round; }
       .sun-path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
@@ -488,7 +510,7 @@ class HorizonProfileCard extends HTMLElement {
 
   createChart() {
     const width = 720;
-    const height = 360;
+    const height = 320;
     const plot = { left: 24, right: 700, top: 24, bottom: 300 };
     const points = clipToAzimuthRange(this._points);
     const solarSegments = classifySolarSegments(this._solarSegments || [], this._points);
@@ -519,34 +541,7 @@ class HorizonProfileCard extends HTMLElement {
       svg.append(
         svgElement("line", { x1: tickX, y1: plot.top, x2: tickX, y2: plot.bottom, class: "grid" }),
       );
-      const label = svgElement("text", {
-        x: tickX,
-        y: plot.bottom + 24,
-        class: "label",
-        "text-anchor": "middle",
-      });
-      label.textContent = `${azimuth}°`;
-      svg.append(label);
     }
-
-    svg.append(
-      svgElement("line", {
-        x1: plot.left,
-        y1: plot.bottom,
-        x2: plot.right,
-        y2: plot.bottom,
-        class: "axis",
-      }),
-    );
-
-    const azimuthLabel = svgElement("text", {
-      x: (plot.left + plot.right) / 2,
-      y: height - 5,
-      class: "label",
-      "text-anchor": "middle",
-    });
-    azimuthLabel.textContent = "Azimuth";
-    svg.append(azimuthLabel);
 
     solarSegments.forEach((segment) => {
       const style =
@@ -574,7 +569,7 @@ class HorizonProfileCard extends HTMLElement {
       const sunColor = this._sunStyles.above_horizon.color;
       const icon = svgElement("g", {
         class: "current-sun",
-        transform: `translate(${centerX} ${centerY})`,
+        transform: `translate(${centerX} ${centerY}) scale(2)`,
         role: "img",
         "aria-label": "Sun's current position",
       });
