@@ -6,7 +6,6 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.storage import Store
 from homeassistant.components.sensor import SensorEntity
-from rasterio.errors import RasterioError
 
 from .cache import cache_matches, make_cache, profile_to_csv
 from .const import (
@@ -15,10 +14,10 @@ from .const import (
     MAX_DISTANCE,
     OBSERVER_HEIGHT,
 )
-from .gen_height_profile import horizon_profile
+from .horizon import horizon_profile
 
 _LOGGER = logging.getLogger(__name__)
-STORAGE_VERSION = 1
+STORAGE_VERSION = 2
 
 
 async def async_setup_entry(
@@ -55,7 +54,7 @@ async def async_setup_entry(
                 AZIMUTH_STEP,
                 OBSERVER_HEIGHT,
             )
-        except (OSError, RasterioError, RuntimeError, ValueError) as err:
+        except (OSError, RuntimeError, ValueError) as err:
             _LOGGER.exception("Could not generate the Copernicus horizon profile")
             raise ConfigEntryNotReady(
                 f"Could not generate the horizon profile: {err}"
