@@ -405,6 +405,79 @@ function localDateTimeTimestamp(year, month, day, hour, minute, second, timeZone
   return timestamp;
 }
 
+function shiftLocalDateTime(timestamp, amount, unit, timeZone) {
+  const local = getLocalDateTime(timestamp, timeZone);
+  let date;
+  if (unit === "months") {
+    const totalMonths = local.year * 12 + local.month - 1 + amount;
+    const year = Math.floor(totalMonths / 12);
+    const month = ((totalMonths % 12) + 12) % 12 + 1;
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    date = new Date(Date.UTC(year, month - 1, Math.min(local.day, lastDay)));
+  } else {
+    date = new Date(Date.UTC(local.year, local.month - 1, local.day + amount));
+  }
+
+  for (let minuteAdjustment = 0; minuteAdjustment <= 180; minuteAdjustment += 1) {
+    const candidate = new Date(Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate(),
+      local.hour,
+      local.minute + minuteAdjustment,
+      local.second,
+    ));
+    try {
+      return localDateTimeTimestamp(
+        candidate.getUTCFullYear(),
+        candidate.getUTCMonth() + 1,
+        candidate.getUTCDate(),
+        candidate.getUTCHours(),
+        candidate.getUTCMinutes(),
+        candidate.getUTCSeconds(),
+        timeZone,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        !error.message.includes("that local time does not exist")
+      ) {
+        throw error;
+      }
+    }
+  }
+
+  throw new Error("Horizon Profile Card: could not find a valid local time for the selected date.");
+}
+
+function getDateSliderBounds(timestamp, timeZone) {
+  const today = getLocalDateTime(timestamp, timeZone);
+  const ordinal = Date.UTC(today.year, today.month - 1, today.day) / 86400000;
+  const earliest = getLocalDateTime(
+    shiftLocalDateTime(timestamp, -6, "months", timeZone),
+    timeZone,
+  );
+  const latest = getLocalDateTime(
+    shiftLocalDateTime(timestamp, 6, "months", timeZone),
+    timeZone,
+  );
+  const earliestOffset =
+    Date.UTC(earliest.year, earliest.month - 1, earliest.day) / 86400000 - ordinal;
+  const latestOffset =
+    Date.UTC(latest.year, latest.month - 1, latest.day) / 86400000 - ordinal;
+  const halfYearDays = Math.max(Math.abs(earliestOffset), latestOffset);
+  return { min: -halfYearDays, max: halfYearDays };
+}
+
+function getCalendarDayOffset(timestamp, referenceTimestamp, timeZone) {
+  const date = getLocalDateTime(timestamp, timeZone);
+  const reference = getLocalDateTime(referenceTimestamp, timeZone);
+  const ordinal = Date.UTC(date.year, date.month - 1, date.day) / 86400000;
+  const referenceOrdinal =
+    Date.UTC(reference.year, reference.month - 1, reference.day) / 86400000;
+  return ordinal - referenceOrdinal;
+}
+
 function getLocalDayRange(timestamp, timeZone) {
   const local = getLocalDateTime(timestamp, timeZone);
   const nextDate = new Date(Date.UTC(local.year, local.month - 1, local.day + 1));
@@ -884,6 +957,18 @@ class HorizonProfileCard extends HTMLElement {
     return formatLocalDateTime(timestamp, timeZone);
   }
 
+  static shiftLocalDateTime(timestamp, amount, unit, timeZone) {
+    return shiftLocalDateTime(timestamp, amount, unit, timeZone);
+  }
+
+  static getDateSliderBounds(timestamp, timeZone) {
+    return getDateSliderBounds(timestamp, timeZone);
+  }
+
+  static getCalendarDayOffset(timestamp, referenceTimestamp, timeZone) {
+    return getCalendarDayOffset(timestamp, referenceTimestamp, timeZone);
+  }
+
   static getAzimuthRange(solarSegments) {
     return getAzimuthRange(solarSegments);
   }
@@ -982,6 +1067,14 @@ class HorizonProfileCard extends HTMLElement {
       );
     }
     this._showDateTimePicker = config.show_datetime_picker === true;
+    if (
+      config.show_date_slider !== undefined &&
+      typeof config.show_date_slider !== "boolean"
+    ) {
+      throw new Error("Horizon Profile Card: 'show_date_slider' must be a boolean.");
+    }
+    this._showDateSlider = config.show_date_slider === true;
+    this._sliderDayOffset = null;
     this._currentTimestamp = parseCurrentDateTime(config.current_datetime);
     this._dateTimeError = null;
     this._solarSignature = null;
@@ -999,7 +1092,10 @@ class HorizonProfileCard extends HTMLElement {
   connectedCallback() {
     if (this._sunTimer) return;
     this._sunTimer = setInterval(() => {
-      if (this.shadowRoot.activeElement === this._dateTimeInput) return;
+      if (
+        this.shadowRoot.activeElement === this._dateTimeInput ||
+        this.shadowRoot.activeElement === this._dateSliderInput
+      ) return;
       this.updateSolarData();
     }, 60 * 1000);
     this.updateSolarData();
@@ -1015,6 +1111,7 @@ class HorizonProfileCard extends HTMLElement {
   selectDateTime(value) {
     try {
       this._currentTimestamp = parseLocalDateTime(value, getTimeZone(this._hass));
+      this._sliderDayOffset = null;
       this._currentMinute = null;
       this._dateTimeError = null;
       this.updateSolarData();
@@ -1027,9 +1124,39 @@ class HorizonProfileCard extends HTMLElement {
 
   selectNow() {
     this._currentTimestamp = null;
+    this._sliderDayOffset = this._showDateSlider ? 0 : null;
     this._currentMinute = null;
     this._dateTimeError = null;
     this.updateSolarData();
+  }
+
+  selectDateOffset(value) {
+    const offset = Number(value);
+    if (!Number.isInteger(offset)) {
+      throw new Error("Horizon Profile Card: date slider value must be a whole number of days.");
+    }
+    const bounds = getDateSliderBounds(Date.now(), getTimeZone(this._hass));
+    if (offset < bounds.min || offset > bounds.max) {
+      throw new Error("Horizon Profile Card: date slider value is outside its allowed range.");
+    }
+
+    this._sliderDayOffset = offset;
+    this._currentTimestamp = null;
+    this._currentMinute = null;
+    this._dateTimeError = null;
+    this.updateSolarData();
+  }
+
+  getSelectedTimestamp() {
+    if (this._sliderDayOffset !== null) {
+      return shiftLocalDateTime(
+        Date.now(),
+        this._sliderDayOffset,
+        "days",
+        getTimeZone(this._hass),
+      );
+    }
+    return this._currentTimestamp === null ? Date.now() : this._currentTimestamp;
   }
 
   updateHorizonData() {
@@ -1122,7 +1249,7 @@ class HorizonProfileCard extends HTMLElement {
       return;
     }
 
-    const now = this._currentTimestamp === null ? Date.now() : this._currentTimestamp;
+    const now = this.getSelectedTimestamp();
     const localDate = getLocalDayRange(now, config.time_zone).date;
     const localYear = getLocalDateTime(now, config.time_zone).year;
     let fixedScaleChanged = false;
@@ -1232,6 +1359,14 @@ class HorizonProfileCard extends HTMLElement {
       .solar-time ha-icon { --mdc-icon-size: 1.35em; color: var(--sun-event-color, #ff9800); }
       .sunrise-time { --sun-event-color: #ffb300; }
       .sunset-time { --sun-event-color: #ff7043; }
+      .date-slider { margin: 0 0 12px; }
+      .date-slider-controls { align-items: center; display: flex; gap: 12px; }
+      .date-slider label { color: var(--secondary-text-color, #666); display: grid; flex: 1; gap: 4px; }
+      .date-slider-track { position: relative; }
+      .date-slider input { accent-color: var(--primary-color, #03a9f4); margin: 4px 0; position: relative; width: 100%; z-index: 1; }
+      .date-slider-midpoint { background: var(--secondary-text-color, #666); height: 14px; left: 50%; pointer-events: none; position: absolute; top: 50%; transform: translate(-50%, -50%); width: 2px; z-index: 2; }
+      .date-slider button { background: var(--secondary-background-color, #eee); border: 0; border-radius: 4px; color: var(--primary-text-color); cursor: pointer; font: inherit; min-height: 34px; padding: 6px 12px; }
+      .date-slider-date { color: var(--primary-text-color); display: block; font-size: var(--body-font-size); }
       .time-controls { align-items: end; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
       .time-controls label { color: var(--secondary-text-color, #666); display: grid; font-size: var(--body-font-size); gap: 4px; }
       .time-controls input { background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #888); border-radius: 4px; color: var(--primary-text-color); font: inherit; padding: 6px; }
@@ -1253,6 +1388,9 @@ class HorizonProfileCard extends HTMLElement {
     }
     if (this._points) {
       card.append(this.createChart());
+      if (this._showDateSlider) {
+        card.append(this.createDateSlider());
+      }
       if (this._astronomicalSunEvents && this._astronomicalSunEvents.length) {
         card.append(this.createSolarTimes());
       }
@@ -1274,10 +1412,7 @@ class HorizonProfileCard extends HTMLElement {
     const input = document.createElement("input");
     input.type = "datetime-local";
     input.setAttribute("aria-label", "Sun date and time (Home Assistant time zone)");
-    input.value = formatLocalDateTime(
-      this._currentTimestamp === null ? Date.now() : this._currentTimestamp,
-      getTimeZone(this._hass),
-    );
+    input.value = formatLocalDateTime(this.getSelectedTimestamp(), getTimeZone(this._hass));
     this._dateTimeInput = input;
     input.addEventListener("change", () => this.selectDateTime(input.value));
     label.append(input);
@@ -1288,6 +1423,62 @@ class HorizonProfileCard extends HTMLElement {
     nowButton.addEventListener("click", () => this.selectNow());
     controls.append(label, nowButton);
     return controls;
+  }
+
+  createDateSlider() {
+    const timeZone = getTimeZone(this._hass);
+    const currentTimestamp = Date.now();
+    const bounds = getDateSliderBounds(currentTimestamp, timeZone);
+    const selectedTimestamp = this.getSelectedTimestamp();
+    const selectedOffset =
+      this._sliderDayOffset === null
+        ? getCalendarDayOffset(selectedTimestamp, currentTimestamp, timeZone)
+        : this._sliderDayOffset;
+    const slider = document.createElement("div");
+    slider.className = "date-slider";
+
+    const controls = document.createElement("div");
+    controls.className = "date-slider-controls";
+    const label = document.createElement("label");
+    label.textContent = "Explore sun path by date";
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = String(bounds.min);
+    input.max = String(bounds.max);
+    input.step = "1";
+    input.value = String(Math.max(bounds.min, Math.min(bounds.max, selectedOffset)));
+    input.setAttribute("aria-label", "Explore sun path by date");
+    this._dateSliderInput = input;
+
+    const track = document.createElement("div");
+    track.className = "date-slider-track";
+    track.append(input);
+    const midpoint = document.createElement("span");
+    midpoint.className = "date-slider-midpoint";
+    midpoint.setAttribute("aria-hidden", "true");
+    track.append(midpoint);
+    label.append(track);
+
+    const date = document.createElement("output");
+    date.className = "date-slider-date";
+    date.textContent = `Selected date: ${getLocalDayRange(selectedTimestamp, timeZone).date}`;
+    input.addEventListener("input", () => {
+      const selectedDate = shiftLocalDateTime(
+        Date.now(),
+        Number(input.value),
+        "days",
+        timeZone,
+      );
+      date.textContent = `Selected date: ${getLocalDayRange(selectedDate, timeZone).date}`;
+    });
+    input.addEventListener("change", () => this.selectDateOffset(input.value));
+    const nowButton = document.createElement("button");
+    nowButton.type = "button";
+    nowButton.textContent = "Now";
+    nowButton.addEventListener("click", () => this.selectNow());
+    controls.append(label, nowButton);
+    slider.append(controls, date);
+    return slider;
   }
 
   createSolarTimes() {

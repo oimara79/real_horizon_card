@@ -161,6 +161,50 @@ test("uses Home Assistant local-day boundaries across daylight saving time", () 
   assert.equal(range.end, Date.parse("2024-03-11T04:00:00Z"));
 });
 
+test("shifts local dates while preserving clock time across DST boundaries", () => {
+  const beforeDst = Date.parse("2024-03-09T06:30:00Z");
+  const shifted = Card.shiftLocalDateTime(
+    beforeDst,
+    1,
+    "days",
+    "America/New_York",
+  );
+  assert.equal(Card.formatLocalDateTime(shifted, "America/New_York"), "2024-03-10T01:30");
+
+  const springGap = Card.shiftLocalDateTime(
+    Date.parse("2024-03-09T07:30:00Z"),
+    1,
+    "days",
+    "America/New_York",
+  );
+  assert.equal(Card.formatLocalDateTime(springGap, "America/New_York"), "2024-03-10T03:00");
+});
+
+test("date slider bounds extend six local calendar months each way", () => {
+  const timestamp = Date.parse("2024-06-15T16:30:00Z");
+  const bounds = Card.getDateSliderBounds(timestamp, "America/New_York");
+  const minDate = Card.shiftLocalDateTime(
+    timestamp,
+    -6,
+    "months",
+    "America/New_York",
+  );
+  const maxDate = Card.shiftLocalDateTime(
+    timestamp,
+    6,
+    "months",
+    "America/New_York",
+  );
+  assert.equal(bounds.min, -bounds.max);
+  assert.ok(
+    Math.abs(Card.getCalendarDayOffset(minDate, timestamp, "America/New_York")) <=
+      Math.abs(bounds.min),
+  );
+  assert.ok(
+    Card.getCalendarDayOffset(maxDate, timestamp, "America/New_York") <= bounds.max,
+  );
+});
+
 test("expands the displayed azimuth range past summer sunrise and sunset", () => {
   const segments = Card.generateSolarPath(
     Date.parse("2024-06-21T16:00:00Z"),
@@ -281,12 +325,75 @@ test("hides the date-time picker by default and rejects non-boolean config", () 
   const card = new Card();
   card.setConfig({ csv: "90,5\n180,5\n270,5" });
   assert.equal(card._showDateTimePicker, false);
+  assert.equal(card._showDateSlider, false);
   assert.equal(card.shadowRoot.children[1].children.length, 2);
 
   assert.throws(
     () => card.setConfig({ csv: "90,5\n180,5", show_datetime_picker: "true" }),
     /show_datetime_picker.*boolean/,
   );
+  assert.throws(
+    () => card.setConfig({ csv: "90,5\n180,5", show_date_slider: "true" }),
+    /show_date_slider.*boolean/,
+  );
+});
+
+test("date slider changes the selected date, preserves current local time, and shows its date", () => {
+  const timeZone = "America/New_York";
+  const card = new Card();
+  card.setConfig({
+    csv: "90,5\n180,5\n270,5",
+    show_date_slider: true,
+    show_datetime_picker: true,
+  });
+  card.hass = {
+    config: {
+      latitude: 40.7,
+      longitude: -74,
+      time_zone: timeZone,
+    },
+    states: {},
+  };
+
+  const haCard = card.shadowRoot.children[1];
+  const sliderPanel = haCard.children.find((child) => child.className === "date-slider");
+  assert.ok(sliderPanel);
+  const sliderControls = sliderPanel.children[0];
+  const label = sliderControls.children[0];
+  const track = label.children[0];
+  const input = track.children[0];
+  const midpoint = track.children[1];
+  const dateOutput = sliderPanel.children[1];
+  assert.equal(input.value, "0");
+  assert.ok(Number(input.min) < 0);
+  assert.ok(Number(input.max) > 0);
+  assert.equal(Number(input.min), -Number(input.max));
+  assert.equal(midpoint.className, "date-slider-midpoint");
+  assert.equal(midpoint.attributes["aria-hidden"], "true");
+
+  const currentTime = Card.formatLocalDateTime(Date.now(), timeZone).slice(11);
+  input.value = "5";
+  input.listeners.input();
+  const expectedTimestamp = Card.shiftLocalDateTime(Date.now(), 5, "days", timeZone);
+  assert.equal(
+    dateOutput.textContent,
+    `Selected date: ${Card.getLocalDayRange(expectedTimestamp, timeZone).date}`,
+  );
+
+  input.listeners.change();
+  assert.equal(card._sliderDayOffset, 5);
+  assert.equal(
+    Card.formatLocalDateTime(card.getSelectedTimestamp(), timeZone).slice(11),
+    currentTime,
+  );
+  assert.equal(
+    Card.getLocalDayRange(card.getSelectedTimestamp(), timeZone).date,
+    Card.getLocalDayRange(expectedTimestamp, timeZone).date,
+  );
+
+  sliderControls.children[1].listeners.click();
+  assert.equal(card._sliderDayOffset, 0);
+  assert.equal(card._currentTimestamp, null);
 });
 
 test("uses the YAML date-time override for the sun marker and daily path", () => {
