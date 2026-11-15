@@ -425,6 +425,195 @@ test("provides compass directions only at visible azimuths", () => {
   );
 });
 
+test("derives repeatable fixed chart bounds from the local summer solstice", () => {
+  const horizon = Card.parseCsv("0,-5\n60,-5\n90,8\n180,75\n270,10\n300,-5\n360,-5");
+  const summer = Card.getSolsticeScaleBounds(
+    Date.parse("2024-06-21T16:00:00Z"),
+    40.7,
+    -74,
+    "America/New_York",
+    horizon,
+  );
+  const winter = Card.getSolsticeScaleBounds(
+    Date.parse("2024-12-21T16:00:00Z"),
+    40.7,
+    -74,
+    "America/New_York",
+    horizon,
+  );
+
+  assert.deepEqual(JSON.parse(JSON.stringify(winter)), JSON.parse(JSON.stringify(summer)));
+  assert.ok(summer.azimuthRange.min < 90);
+  assert.ok(summer.azimuthRange.max > 270);
+  assert.ok(summer.minHeight < -5);
+  assert.ok(summer.maxHeight > 75);
+});
+
+test("generates winter solstice, summer solstice, and equinox reference paths", () => {
+  const paths = Card.getSeasonalSolarPaths(
+    Date.parse("2024-06-21T16:00:00Z"),
+    40.7,
+    -74,
+    "America/New_York",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(paths.map(({ type, date }) => ({ type, date })))),
+    [
+      { type: "solstice", date: "2024-06-21" },
+      { type: "solstice", date: "2024-12-21" },
+      { type: "equinox", date: "2024-03-20" },
+    ],
+  );
+  assert.ok(paths.every((path) => path.segments.flat().length > 10));
+});
+
+test("fixed_scale is opt-in and must be configured as a boolean", () => {
+  const card = new Card();
+  card.setConfig({ csv: "90,5\n180,5\n270,5" });
+  assert.equal(card._fixedScale, false);
+
+  card.setConfig({ csv: "90,5\n180,5\n270,5", fixed_scale: true });
+  assert.equal(card._fixedScale, true);
+  assert.throws(
+    () => card.setConfig({ csv: "90,5\n180,5", fixed_scale: "true" }),
+    /fixed_scale.*boolean/,
+  );
+});
+
+test("seasonal paths are disabled by default and configure their styles", () => {
+  const card = new Card();
+  card.setConfig({ csv: "90,5\n180,5\n270,5" });
+  assert.equal(card._showSeasonalPaths, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(card._solsticeStyle)), {
+    color: "#aeb4b8",
+    line_style: "dashed",
+    line_width: 1.5,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(card._equinoxStyle)), {
+    color: "#c5cace",
+    line_style: "solid",
+    line_width: 1.5,
+  });
+
+  card.setConfig({
+    csv: "90,5\n180,5\n270,5",
+    show_seasonal_paths: true,
+    solstice_curve: { color: "#aaaaaa", line_style: "solid", line_width: 2 },
+    equinox_curve: { color: "#bbbbbb", line_style: "dashed", line_width: 3 },
+  });
+  assert.equal(card._showSeasonalPaths, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(card._solsticeStyle)), {
+    color: "#aaaaaa",
+    line_style: "solid",
+    line_width: 2,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(card._equinoxStyle)), {
+    color: "#bbbbbb",
+    line_style: "dashed",
+    line_width: 3,
+  });
+  assert.throws(
+    () => card.setConfig({ csv: "90,5\n180,5", show_seasonal_paths: "true" }),
+    /show_seasonal_paths.*boolean/,
+  );
+});
+
+test("renders seasonal sun paths with the separate solstice and equinox styles", () => {
+  const card = new Card();
+  card.setConfig({
+    csv: "0,0\n90,5\n180,10\n270,5\n360,0",
+    show_seasonal_paths: true,
+    solstice_curve: { color: "#aaaaaa", line_style: "solid", line_width: 2 },
+    equinox_curve: { color: "#bbbbbb", line_style: "dashed", line_width: 3 },
+  });
+  card._seasonalPaths = [
+    { type: "solstice", date: "2024-06-21", segments: [[
+      { azimuth: 100, elevation: 5 },
+      { azimuth: 180, elevation: 60 },
+    ]] },
+    { type: "solstice", date: "2024-12-21", segments: [[
+      { azimuth: 110, elevation: 5 },
+      { azimuth: 180, elevation: 30 },
+    ]] },
+    { type: "equinox", date: "2024-03-20", segments: [[
+      { azimuth: 105, elevation: 5 },
+      { azimuth: 180, elevation: 45 },
+    ]] },
+  ];
+  card._azimuthRange = { min: 90, max: 270 };
+
+  const seasonalPaths = card.createChart().children.filter(
+    (element) => element.attributes.class &&
+      element.attributes.class.includes("seasonal-sun-path"),
+  );
+  assert.equal(seasonalPaths.length, 3);
+  assert.deepEqual(
+    seasonalPaths.map((path) => [
+      path.attributes.class,
+      path.attributes["data-date"],
+      path.attributes.stroke,
+      path.attributes["stroke-width"],
+      path.attributes["stroke-dasharray"],
+    ]),
+    [
+      ["seasonal-sun-path solstice-sun-path", "2024-06-21", "#aaaaaa", "2", "none"],
+      ["seasonal-sun-path solstice-sun-path", "2024-12-21", "#aaaaaa", "2", "none"],
+      ["seasonal-sun-path equinox-sun-path", "2024-03-20", "#bbbbbb", "3", "6 4"],
+    ],
+  );
+});
+
+test("enabling seasonal paths expands the adaptive range and disabling removes them", () => {
+  const config = {
+    csv: "0,0\n90,5\n180,10\n270,5\n360,0",
+    current_datetime: "2024-06-21T12:00:00-04:00",
+  };
+  const card = new Card();
+  card.setConfig(config);
+  card.hass = {
+    config: {
+      latitude: 40.7,
+      longitude: -74,
+      time_zone: "America/New_York",
+    },
+    states: {},
+  };
+  const dailyRange = JSON.parse(JSON.stringify(card._azimuthRange));
+
+  card.setConfig({ ...config, show_seasonal_paths: true });
+  assert.equal(card._seasonalPaths.length, 3);
+  assert.ok(card._azimuthRange.min <= dailyRange.min);
+  assert.ok(card._azimuthRange.max >= dailyRange.max);
+
+  card.setConfig(config);
+  assert.equal(card._seasonalPaths.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(card._azimuthRange)), dailyRange);
+});
+
+test("keeps the fixed plot bounds while the selected date changes", () => {
+  const card = new Card();
+  card.setConfig({
+    csv: "50,5\n90,8\n180,20\n270,10\n310,5",
+    fixed_scale: true,
+    current_datetime: "2024-06-21T12:00:00-04:00",
+  });
+  card.hass = {
+    config: {
+      latitude: 40.7,
+      longitude: -74,
+      time_zone: "America/New_York",
+    },
+    states: {},
+  };
+  const initialRange = JSON.parse(JSON.stringify(card._azimuthRange));
+  const initialBounds = JSON.parse(JSON.stringify(card._fixedScaleBounds));
+
+  card.selectDateTime("2024-12-21T12:00");
+
+  assert.deepEqual(JSON.parse(JSON.stringify(card._azimuthRange)), initialRange);
+  assert.deepEqual(JSON.parse(JSON.stringify(card._fixedScaleBounds)), initialBounds);
+});
+
 test("renders astronomical sunrise and sunset times with matching icons", () => {
   const card = new Card();
   card.setConfig({

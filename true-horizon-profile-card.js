@@ -4,6 +4,10 @@ const MAX_AZIMUTH = 270;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ASTRONOMICAL_HORIZON = -0.833;
 const DEFAULT_FONT_SIZES = { title: 24, body: 16, chart: 20 };
+const DEFAULT_SEASONAL_PATH_STYLES = {
+  solstice: { color: "#aeb4b8", line_style: "dashed", line_width: 1.5 },
+  equinox: { color: "#c5cace", line_style: "solid", line_width: 1.5 },
+};
 const DEFAULT_SUN_STYLES = {
   below_horizon: { color: "#ff9800", line_style: "dashed", line_width: 2.5 },
   above_horizon: { color: "#ff9800", line_style: "solid", line_width: 2.5 },
@@ -93,6 +97,45 @@ function parseFontSizes(config) {
     result[name] = value;
   });
   return result;
+}
+
+function parseSeasonalPathStyle(config, season) {
+  return parseLineStyle(
+    config,
+    DEFAULT_SEASONAL_PATH_STYLES[season],
+    `${season}_curve`,
+  );
+}
+
+function getSeasonalSolarPaths(timestamp, latitude, longitude, timeZone) {
+  const year = getLocalDateTime(timestamp, timeZone).year;
+  const referenceDates = [
+    { type: "solstice", month: 6, day: 21 },
+    { type: "solstice", month: 12, day: 21 },
+    { type: "equinox", month: 3, day: 20 },
+  ];
+
+  return referenceDates.map(({ type, month, day }) => {
+    const referenceTimestamp = localDateTimeTimestamp(
+      year,
+      month,
+      day,
+      12,
+      0,
+      0,
+      timeZone,
+    );
+    return {
+      type,
+      date: `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
+      segments: generateSolarPath(
+        referenceTimestamp,
+        latitude,
+        longitude,
+        timeZone,
+      ),
+    };
+  });
 }
 
 function parseCurrentDateTime(value) {
@@ -583,6 +626,44 @@ function getAzimuthRange(solarSegments) {
   };
 }
 
+function getSolsticeScaleBounds(
+  timestamp,
+  latitude,
+  longitude,
+  timeZone,
+  horizonPoints,
+) {
+  const solsticePaths = getSeasonalSolarPaths(
+    timestamp,
+    latitude,
+    longitude,
+    timeZone,
+  ).filter((path) => path.type === "solstice");
+  const solsticeSegments = solsticePaths.flatMap((path) => path.segments);
+  const azimuthRange = getAzimuthRange(solsticeSegments);
+  const horizon = clipToAzimuthRange(
+    horizonPoints || [],
+    azimuthRange.min,
+    azimuthRange.max,
+  );
+  const solarHeights = solsticeSegments.flatMap((segment) =>
+    segment.map((point) => point.elevation),
+  );
+  let minHeight = Math.min(0, ...horizon.map((point) => point.height));
+  let maxHeight = Math.max(
+    0,
+    ...horizon.map((point) => point.height),
+    ...solarHeights,
+    Math.min(90, 113.44 - Math.abs(latitude)),
+  );
+  if (minHeight === maxHeight) maxHeight = minHeight === 0 ? 10 : minHeight + 1;
+  const padding = (maxHeight - minHeight) * 0.08;
+  if (minHeight < 0) minHeight -= padding;
+  if (maxHeight > 0) maxHeight += padding;
+
+  return { azimuthRange, minHeight, maxHeight };
+}
+
 function unwrapAzimuth(azimuth, range) {
   const candidates = [azimuth - 360, azimuth, azimuth + 360];
   const visible = candidates.filter(
@@ -807,6 +888,26 @@ class HorizonProfileCard extends HTMLElement {
     return getAzimuthRange(solarSegments);
   }
 
+  static getSolsticeScaleBounds(
+    timestamp,
+    latitude,
+    longitude,
+    timeZone,
+    horizonPoints,
+  ) {
+    return getSolsticeScaleBounds(
+      timestamp,
+      latitude,
+      longitude,
+      timeZone,
+      horizonPoints,
+    );
+  }
+
+  static getSeasonalSolarPaths(timestamp, latitude, longitude, timeZone) {
+    return getSeasonalSolarPaths(timestamp, latitude, longitude, timeZone);
+  }
+
   static unwrapAzimuth(azimuth, range) {
     return unwrapAzimuth(azimuth, range);
   }
@@ -850,6 +951,29 @@ class HorizonProfileCard extends HTMLElement {
     this._horizonFill = parseHorizonFill(config.horizon_fill);
     this._fontSizes = parseFontSizes(config.font_sizes);
     if (
+      config.show_seasonal_paths !== undefined &&
+      typeof config.show_seasonal_paths !== "boolean"
+    ) {
+      throw new Error(
+        "Horizon Profile Card: 'show_seasonal_paths' must be a boolean.",
+      );
+    }
+    this._showSeasonalPaths = config.show_seasonal_paths === true;
+    this._solsticeStyle = parseSeasonalPathStyle(
+      config.solstice_curve,
+      "solstice",
+    );
+    this._equinoxStyle = parseSeasonalPathStyle(
+      config.equinox_curve,
+      "equinox",
+    );
+    if (config.fixed_scale !== undefined && typeof config.fixed_scale !== "boolean") {
+      throw new Error("Horizon Profile Card: 'fixed_scale' must be a boolean.");
+    }
+    this._fixedScale = config.fixed_scale === true;
+    this._fixedScaleCacheKey = null;
+    this._fixedScalePoints = null;
+    if (
       config.show_datetime_picker !== undefined &&
       typeof config.show_datetime_picker !== "boolean"
     ) {
@@ -860,6 +984,9 @@ class HorizonProfileCard extends HTMLElement {
     this._showDateTimePicker = config.show_datetime_picker === true;
     this._currentTimestamp = parseCurrentDateTime(config.current_datetime);
     this._dateTimeError = null;
+    this._solarSignature = null;
+    this._currentMinute = null;
+    this.updateSolarData();
     this.render();
   }
 
@@ -967,6 +1094,10 @@ class HorizonProfileCard extends HTMLElement {
       this._solarSegments = [];
       this._astronomicalSunEvents = [];
       this._currentSunPosition = null;
+      this._azimuthRange = null;
+      this._fixedScaleBounds = null;
+      this._seasonalPaths = [];
+      this._seasonalSignature = null;
       return;
     }
 
@@ -984,16 +1115,70 @@ class HorizonProfileCard extends HTMLElement {
       this._solarSegments = [];
       this._astronomicalSunEvents = [];
       this._currentSunPosition = null;
+      this._azimuthRange = null;
+      this._fixedScaleBounds = null;
+      this._seasonalPaths = [];
+      this._seasonalSignature = null;
       return;
     }
 
     const now = this._currentTimestamp === null ? Date.now() : this._currentTimestamp;
     const localDate = getLocalDayRange(now, config.time_zone).date;
+    const localYear = getLocalDateTime(now, config.time_zone).year;
+    let fixedScaleChanged = false;
+    if (this._fixedScale) {
+      const fixedScaleKey = `${latitude}|${longitude}|${config.time_zone}|${localYear}`;
+      if (
+        fixedScaleKey !== this._fixedScaleCacheKey ||
+        this._fixedScalePoints !== this._points
+      ) {
+        this._fixedScaleBounds = getSolsticeScaleBounds(
+          now,
+          latitude,
+          longitude,
+          config.time_zone,
+          this._points || [],
+        );
+        this._fixedScaleCacheKey = fixedScaleKey;
+        this._fixedScalePoints = this._points;
+        this._azimuthRange = this._fixedScaleBounds.azimuthRange;
+        fixedScaleChanged = true;
+      }
+    } else {
+      this._fixedScaleBounds = null;
+      this._fixedScaleCacheKey = null;
+      this._fixedScalePoints = null;
+    }
+    let seasonalPathsChanged = false;
+    if (this._showSeasonalPaths) {
+      const seasonalSignature =
+        `${latitude}|${longitude}|${config.time_zone}|${localYear}`;
+      if (seasonalSignature !== this._seasonalSignature) {
+        this._seasonalPaths = getSeasonalSolarPaths(
+          now,
+          latitude,
+          longitude,
+          config.time_zone,
+        );
+        this._seasonalSignature = seasonalSignature;
+        seasonalPathsChanged = true;
+      }
+    } else if (this._seasonalPaths && this._seasonalPaths.length) {
+      this._seasonalPaths = [];
+      this._seasonalSignature = null;
+      seasonalPathsChanged = true;
+    }
     const signature = `${latitude}|${longitude}|${config.time_zone}|${localDate}`;
+    const solarDateChanged = signature !== this._solarSignature;
     const currentMinute = Math.floor(now / 60000);
-    if (signature === this._solarSignature && currentMinute === this._currentMinute) return;
+    if (
+      signature === this._solarSignature &&
+      currentMinute === this._currentMinute &&
+      !fixedScaleChanged &&
+      !seasonalPathsChanged
+    ) return;
 
-    if (signature !== this._solarSignature) {
+    if (solarDateChanged) {
       this._solarSignature = signature;
       this._solarSegments = generateSolarPath(now, latitude, longitude, config.time_zone);
       this._astronomicalSunEvents = findAstronomicalSunEvents(
@@ -1002,7 +1187,15 @@ class HorizonProfileCard extends HTMLElement {
         longitude,
         config.time_zone,
       );
-      this._azimuthRange = getAzimuthRange(this._solarSegments);
+    }
+    if (!this._fixedScale && (solarDateChanged || seasonalPathsChanged)) {
+      const rangeSegments = [...(this._solarSegments || [])];
+      if (this._showSeasonalPaths) {
+        rangeSegments.push(
+          ...this._seasonalPaths.flatMap((season) => season.segments),
+        );
+      }
+      this._azimuthRange = getAzimuthRange(rangeSegments);
     }
     this._currentMinute = currentMinute;
     this._currentSunPosition = getVisibleSunPosition(now, latitude, longitude);
@@ -1148,13 +1341,29 @@ class HorizonProfileCard extends HTMLElement {
     const solarSegments = classifySolarSegments(this._solarSegments || [], this._points);
     const allHeights = points
       .map((point) => point.height)
-      .concat(solarSegments.flatMap((segment) => segment.points.map((point) => point.elevation)));
-    let minHeight = Math.min(0, ...allHeights);
-    let maxHeight = Math.max(0, ...allHeights);
-    if (minHeight === maxHeight) maxHeight = minHeight === 0 ? 10 : minHeight + 1;
-    const padding = (maxHeight - minHeight) * 0.08;
-    if (minHeight < 0) minHeight -= padding;
-    if (maxHeight > 0) maxHeight += padding;
+      .concat(
+        solarSegments.flatMap((segment) =>
+          segment.points.map((point) => point.elevation),
+        ),
+        (this._seasonalPaths || []).flatMap((season) =>
+          season.segments.flatMap((segment) =>
+            segment.map((point) => point.elevation),
+          ),
+        ),
+      );
+    let minHeight;
+    let maxHeight;
+    if (this._fixedScaleBounds) {
+      minHeight = this._fixedScaleBounds.minHeight;
+      maxHeight = this._fixedScaleBounds.maxHeight;
+    } else {
+      minHeight = Math.min(0, ...allHeights);
+      maxHeight = Math.max(0, ...allHeights);
+      if (minHeight === maxHeight) maxHeight = minHeight === 0 ? 10 : minHeight + 1;
+      const padding = (maxHeight - minHeight) * 0.08;
+      if (minHeight < 0) minHeight -= padding;
+      if (maxHeight > 0) maxHeight += padding;
+    }
 
     const x = (azimuth) =>
       plot.left + ((azimuth - range.min) / (range.max - range.min)) * (plot.right - plot.left);
@@ -1202,6 +1411,30 @@ class HorizonProfileCard extends HTMLElement {
         }),
       );
     }
+
+    (this._seasonalPaths || []).forEach((season) => {
+      const style =
+        season.type === "solstice" ? this._solsticeStyle : this._equinoxStyle;
+      season.segments.forEach((segment) => {
+        if (segment.length < 2) return;
+        const path = segment
+          .map((point, index) =>
+            `${index === 0 ? "M" : "L"}${x(point.azimuth)},${y(point.elevation)}`,
+          )
+          .join(" ");
+        svg.append(
+          svgElement("path", {
+            d: path,
+            class: `seasonal-sun-path ${season.type}-sun-path`,
+            "data-date": season.date,
+            fill: "none",
+            stroke: style.color,
+            "stroke-width": style.line_width,
+            "stroke-dasharray": style.line_style === "dashed" ? "6 4" : "none",
+          }),
+        );
+      });
+    });
 
     solarSegments.forEach((segment) => {
       const style =
