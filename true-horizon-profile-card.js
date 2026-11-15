@@ -9,7 +9,7 @@ const DEFAULT_SEASONAL_PATH_STYLES = {
   equinox: { color: "#c5cace", line_style: "solid", line_width: 1.5 },
 };
 const DEFAULT_SUN_STYLES = {
-  below_horizon: { color: "#ff9800", line_style: "dashed", line_width: 2.5 },
+  below_horizon: { color: "#9e9e9e", line_style: "dashed", line_width: 2.5 },
   above_horizon: { color: "#ff9800", line_style: "solid", line_width: 2.5 },
 };
 
@@ -1461,7 +1461,11 @@ class HorizonProfileCard extends HTMLElement {
       if (chartAzimuth !== null) {
         const centerX = x(chartAzimuth);
         const centerY = y(elevation);
-        const sunColor = this._sunStyles.above_horizon.color;
+        const horizon = interpolateCyclicAt(this._points, azimuth);
+        const sunColor =
+          horizon && elevation < horizon.height
+            ? this._sunStyles.below_horizon.color
+            : this._sunStyles.above_horizon.color;
         const icon = svgElement("g", {
           class: "current-sun",
           transform: `translate(${centerX} ${centerY}) scale(2)`,

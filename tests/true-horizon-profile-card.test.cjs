@@ -197,7 +197,7 @@ test("keeps the default azimuth range when sunrise and sunset are inside it", ()
 test("provides configurable default and overridden sun-curve styles", () => {
   const defaults = Card.parseSunStyles();
   assert.deepEqual(JSON.parse(JSON.stringify(defaults)), {
-    below_horizon: { color: "#ff9800", line_style: "dashed", line_width: 2.5 },
+    below_horizon: { color: "#9e9e9e", line_style: "dashed", line_width: 2.5 },
     above_horizon: { color: "#ff9800", line_style: "solid", line_width: 2.5 },
   });
 
@@ -796,4 +796,38 @@ test("renders below and above profile segments with their configured SVG styles"
   assert.ok(!chartElements.some(
     (element) => element.name === "text" && /^\d+°$/.test(element.textContent),
   ));
+});
+
+test("colors the current sun marker according to its position against the horizon profile", () => {
+  const card = new Card();
+  card.setConfig({
+    csv: "90,5\n150,5\n270,5",
+    sun_curve: {
+      below_horizon: { color: "#888888" },
+      above_horizon: { color: "#ff9800" },
+    },
+  });
+  card._currentSunPosition = { azimuth: 120, elevation: 3 };
+
+  const belowMarker = card.createChart().children.find(
+    (element) => element.name === "g" && element.attributes.class === "current-sun",
+  );
+  assert.equal(
+    belowMarker.children.find((element) => element.name === "circle").attributes.fill,
+    "#888888",
+  );
+  assert.ok(
+    belowMarker.children
+      .filter((element) => element.name === "line")
+      .every((element) => element.attributes.stroke === "#888888"),
+  );
+
+  card._currentSunPosition = { azimuth: 120, elevation: 8 };
+  const aboveMarker = card.createChart().children.find(
+    (element) => element.name === "g" && element.attributes.class === "current-sun",
+  );
+  assert.equal(
+    aboveMarker.children.find((element) => element.name === "circle").attributes.fill,
+    "#ff9800",
+  );
 });
