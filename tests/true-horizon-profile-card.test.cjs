@@ -6,12 +6,14 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "true-horizon-profile-card.js"), "utf8");
 let Card;
+let registeredCardType;
 class MockElement {
   constructor(name) {
     this.name = name;
     this.attributes = {};
     this.children = [];
     this.listeners = {};
+    this.style = {};
   }
 
   setAttribute(name, value) {
@@ -39,7 +41,8 @@ const context = {
     }
   },
   customElements: {
-    define: (_name, card) => {
+    define: (name, card) => {
+      registeredCardType = name;
       Card = card;
     },
     get: () => undefined,
@@ -51,6 +54,10 @@ const context = {
   },
 };
 vm.runInNewContext(source, context);
+
+test("registers the renamed Lovelace card type", () => {
+  assert.equal(registeredCardType, "true-horizon-profile-card");
+});
 
 test("parses headered or headerless CSV and sorts measurements", () => {
   const points = Card.parseCsv("azimuth,height\n180,12\n90,5\n");
@@ -255,7 +262,7 @@ test("date-time picker changes the selected time and Now returns to live time", 
   };
 
   const haCard = card.shadowRoot.children[1];
-  const controls = haCard.children[1];
+  const controls = haCard.children.find((child) => child.className === "time-controls");
   const input = controls.children[0].children[0];
   const nowButton = controls.children[1];
   input.value = "2024-06-01T12:34";
@@ -339,6 +346,130 @@ test("provides a default and configurable horizon fill color", () => {
   assert.throws(() => Card.parseHorizonFill(" "), /horizon_fill.*color string/);
 });
 
+test("provides larger default font sizes and validates YAML overrides", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(Card.parseFontSizes())), {
+    title: 24,
+    body: 16,
+    chart: 20,
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Card.parseFontSizes({ title: 28, body: 18 }))),
+    { title: 28, body: 18, chart: 20 },
+  );
+  assert.throws(
+    () => Card.parseFontSizes({ chart: 0 }),
+    /font_sizes\.chart.*positive number/,
+  );
+  assert.throws(
+    () => Card.parseFontSizes([]),
+    /font_sizes.*object/,
+  );
+});
+
+test("calculates standard local sunrise and sunset times for the selected date", () => {
+  const events = Card.findAstronomicalSunEvents(
+    Date.parse("2024-06-21T16:00:00Z"),
+    40.7,
+    -74,
+    "America/New_York",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(events.map(({ type }) => type))),
+    ["sunrise", "sunset"],
+  );
+  assert.ok(events[0].timestamp > Date.parse("2024-06-21T09:00:00Z"));
+  assert.ok(events[0].timestamp < Date.parse("2024-06-21T11:00:00Z"));
+  assert.ok(events[1].timestamp > Date.parse("2024-06-22T00:00:00Z"));
+  assert.ok(events[1].timestamp < Date.parse("2024-06-22T02:00:00Z"));
+  events.forEach((event) => {
+    assert.ok(
+      Math.abs(
+        Card.solarPosition(event.timestamp, 40.7, -74).elevation + 0.833,
+      ) < 0.001,
+    );
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Card.findAstronomicalSunEvents(
+      Date.parse("2024-06-21T12:00:00Z"),
+      70,
+      0,
+      "Europe/Oslo",
+    ))),
+    [],
+  );
+});
+
+test("provides compass directions only at visible azimuths", () => {
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Card.getCompassDirections({ min: 90, max: 270 }))),
+    [
+      { azimuth: 90, label: "E" },
+      { azimuth: 135, label: "SE" },
+      { azimuth: 180, label: "S" },
+      { azimuth: 225, label: "SW" },
+      { azimuth: 270, label: "W" },
+    ],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(Card.getCompassDirections({ min: 30, max: 360 }))),
+    [
+      { azimuth: 45, label: "NE" },
+      { azimuth: 90, label: "E" },
+      { azimuth: 135, label: "SE" },
+      { azimuth: 180, label: "S" },
+      { azimuth: 225, label: "SW" },
+      { azimuth: 270, label: "W" },
+      { azimuth: 315, label: "NW" },
+      { azimuth: 360, label: "N" },
+    ],
+  );
+});
+
+test("renders astronomical sunrise and sunset times with matching icons", () => {
+  const card = new Card();
+  card.setConfig({
+    csv: "90,5\n180,5\n270,5",
+    font_sizes: { title: 28, body: 18, chart: 24 },
+  });
+  card._hass = { config: { time_zone: "America/New_York" } };
+  card._azimuthRange = { min: 50, max: 310 };
+  card._astronomicalSunEvents = [
+    { type: "sunrise", azimuth: 60, timestamp: Date.parse("2024-06-21T09:25:00Z") },
+    { type: "sunset", azimuth: 300, timestamp: Date.parse("2024-06-22T00:30:00Z") },
+  ];
+  card.render();
+
+  const haCard = card.shadowRoot.children[1];
+  const chart = haCard.children[1];
+  const solarTimes = haCard.children[2];
+  assert.equal(chart.name, "svg");
+  assert.equal(solarTimes.className, "solar-times");
+  assert.ok(haCard.children.indexOf(solarTimes) > haCard.children.indexOf(chart));
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(solarTimes.children.map((item) => ({
+      label: item.attributes["aria-label"],
+      icon: item.children[0].attributes.icon,
+      time: item.children[1].textContent,
+    })))),
+    [
+      {
+        label: "Sunrise 05:25",
+        icon: "mdi:weather-sunset-up",
+        time: "05:25",
+      },
+      {
+        label: "Sunset 20:30",
+        icon: "mdi:weather-sunset-down",
+        time: "20:30",
+      },
+    ],
+  );
+  assert.ok(solarTimes.children.every((item) => item.style.left.endsWith("%")));
+  assert.match(card.shadowRoot.children[0].textContent, /--title-font-size: 28px/);
+  assert.match(card.shadowRoot.children[0].textContent, /--body-font-size: 18px/);
+  assert.match(card.shadowRoot.children[0].textContent, /--chart-font-size: 24px/);
+});
+
 test("splits sun-path segments when they cross the CSV horizon profile", () => {
   const styled = Card.classifySolarSegments(
     [[
@@ -407,6 +538,19 @@ test("renders below and above profile segments with their configured SVG styles"
   card._hass = { config: { time_zone: "UTC" } };
 
   const chartElements = card.createChart().children;
+  const compassLabels = chartElements.filter(
+    (element) => element.attributes.class === "compass-direction",
+  );
+  assert.deepEqual(
+    compassLabels.map((element) => [element.textContent, Number(element.attributes.x)]),
+    [
+      ["E", 24],
+      ["SE", 193],
+      ["S", 362],
+      ["SW", 531],
+      ["W", 700],
+    ],
+  );
   const eventLabels = chartElements.filter(
     (element) => element.attributes.class === "sun-event-label",
   );
@@ -414,7 +558,8 @@ test("renders below and above profile segments with their configured SVG styles"
   assert.ok(eventLabels.every((element) => element.attributes["text-anchor"] === "middle"));
   assert.ok(eventLabels.every((element) => Number(element.attributes.y) > 300));
   assert.ok(Math.abs(Number(eventLabels[0].attributes.x) - (24 + (20 / 180) * 676)) < 0.001);
-  assert.match(card.shadowRoot.children[0].textContent, /font: 600 16px sans-serif/);
+  assert.match(card.shadowRoot.children[0].textContent, /\.sun-event-label \{[^}]*font-family: inherit/);
+  assert.match(card.shadowRoot.children[0].textContent, /\.sun-event-label \{[^}]*font-size: var\(--body-font-size\)/);
   const paths = chartElements.filter(
     (element) => element.name === "path" && element.attributes.class === "sun-path",
   );

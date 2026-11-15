@@ -1,7 +1,9 @@
-const CARD_TYPE = "horizon-profile-card";
+const CARD_TYPE = "true-horizon-profile-card";
 const MIN_AZIMUTH = 90;
 const MAX_AZIMUTH = 270;
 const SVG_NS = "http://www.w3.org/2000/svg";
+const ASTRONOMICAL_HORIZON = -0.833;
+const DEFAULT_FONT_SIZES = { title: 24, body: 16, chart: 20 };
 const DEFAULT_SUN_STYLES = {
   below_horizon: { color: "#ff9800", line_style: "dashed", line_width: 2.5 },
   above_horizon: { color: "#ff9800", line_style: "solid", line_width: 2.5 },
@@ -71,6 +73,26 @@ function parseHorizonFill(value) {
     throw new Error("Horizon Profile Card: 'horizon_fill' must be a non-empty color string.");
   }
   return value.trim();
+}
+
+function parseFontSizes(config) {
+  if (config === undefined) return { ...DEFAULT_FONT_SIZES };
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("Horizon Profile Card: 'font_sizes' must be an object.");
+  }
+
+  const result = { ...DEFAULT_FONT_SIZES };
+  Object.entries(DEFAULT_FONT_SIZES).forEach(([name, fallback]) => {
+    const value = config[name];
+    if (value === undefined) return;
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 72) {
+      throw new Error(
+        `Horizon Profile Card: 'font_sizes.${name}' must be a positive number no greater than 72.`,
+      );
+    }
+    result[name] = value;
+  });
+  return result;
 }
 
 function parseCurrentDateTime(value) {
@@ -480,6 +502,73 @@ function generateSolarPath(timestamp, latitude, longitude, timeZone) {
   return segments;
 }
 
+function findAstronomicalSunEvents(timestamp, latitude, longitude, timeZone) {
+  const day = getLocalDayRange(timestamp, timeZone);
+  const step = 2 * 60 * 1000;
+  let previousTime = day.start;
+  let previousElevation = solarPosition(previousTime, latitude, longitude).elevation;
+  let sunrise = null;
+  let sunset = null;
+
+  for (let time = Math.min(previousTime + step, day.end); time <= day.end; time = Math.min(time + step, day.end)) {
+    const elevation = solarPosition(time, latitude, longitude).elevation;
+    const previousAbove = previousElevation > ASTRONOMICAL_HORIZON;
+    const above = elevation > ASTRONOMICAL_HORIZON;
+
+    if (previousAbove !== above) {
+      let lower = previousTime;
+      let upper = time;
+      const lowerAbove = previousAbove;
+      for (let iteration = 0; iteration < 24; iteration += 1) {
+        const middle = (lower + upper) / 2;
+        const middleAbove =
+          solarPosition(middle, latitude, longitude).elevation > ASTRONOMICAL_HORIZON;
+        if (middleAbove === lowerAbove) {
+          lower = middle;
+        } else {
+          upper = middle;
+        }
+      }
+
+      const eventTimestamp = (lower + upper) / 2;
+      const event = {
+        timestamp: eventTimestamp,
+        ...solarPosition(eventTimestamp, latitude, longitude),
+      };
+      if (above && !sunrise) sunrise = { type: "sunrise", ...event };
+      if (!above) sunset = { type: "sunset", ...event };
+    }
+
+    if (time === day.end) break;
+    previousTime = time;
+    previousElevation = elevation;
+  }
+
+  return [sunrise, sunset].filter(Boolean);
+}
+
+function getCompassDirections(range) {
+  const directions = [
+    { azimuth: 0, label: "N" },
+    { azimuth: 45, label: "NE" },
+    { azimuth: 90, label: "E" },
+    { azimuth: 135, label: "SE" },
+    { azimuth: 180, label: "S" },
+    { azimuth: 225, label: "SW" },
+    { azimuth: 270, label: "W" },
+    { azimuth: 315, label: "NW" },
+  ];
+  return directions
+    .flatMap(({ azimuth, label }) =>
+      [-720, -360, 0, 360, 720]
+        .map((offset) => ({ azimuth: azimuth + offset, label }))
+        .filter((direction) =>
+          direction.azimuth >= range.min && direction.azimuth <= range.max,
+        ),
+    )
+    .sort((a, b) => a.azimuth - b.azimuth);
+}
+
 function getAzimuthRange(solarSegments) {
   const solarPoints = solarSegments.flat();
   if (!solarPoints.length) {
@@ -678,6 +767,14 @@ class HorizonProfileCard extends HTMLElement {
     return generateSolarPath(timestamp, latitude, longitude, timeZone);
   }
 
+  static findAstronomicalSunEvents(timestamp, latitude, longitude, timeZone) {
+    return findAstronomicalSunEvents(timestamp, latitude, longitude, timeZone);
+  }
+
+  static getCompassDirections(range) {
+    return getCompassDirections(range);
+  }
+
   static parseSunStyles(config) {
     return parseSunStyles(config);
   }
@@ -688,6 +785,10 @@ class HorizonProfileCard extends HTMLElement {
 
   static parseHorizonFill(value) {
     return parseHorizonFill(value);
+  }
+
+  static parseFontSizes(config) {
+    return parseFontSizes(config);
   }
 
   static parseCurrentDateTime(value) {
@@ -747,6 +848,7 @@ class HorizonProfileCard extends HTMLElement {
     this._sunStyles = parseSunStyles(config.sun_curve);
     this._horizonStyle = parseHorizonStyle(config.horizon_curve);
     this._horizonFill = parseHorizonFill(config.horizon_fill);
+    this._fontSizes = parseFontSizes(config.font_sizes);
     if (
       config.show_datetime_picker !== undefined &&
       typeof config.show_datetime_picker !== "boolean"
@@ -863,6 +965,7 @@ class HorizonProfileCard extends HTMLElement {
     if (!config || !config.time_zone) {
       this._solarSignature = null;
       this._solarSegments = [];
+      this._astronomicalSunEvents = [];
       this._currentSunPosition = null;
       return;
     }
@@ -879,6 +982,7 @@ class HorizonProfileCard extends HTMLElement {
     ) {
       this._solarSignature = null;
       this._solarSegments = [];
+      this._astronomicalSunEvents = [];
       this._currentSunPosition = null;
       return;
     }
@@ -892,6 +996,12 @@ class HorizonProfileCard extends HTMLElement {
     if (signature !== this._solarSignature) {
       this._solarSignature = signature;
       this._solarSegments = generateSolarPath(now, latitude, longitude, config.time_zone);
+      this._astronomicalSunEvents = findAstronomicalSunEvents(
+        now,
+        latitude,
+        longitude,
+        config.time_zone,
+      );
       this._azimuthRange = getAzimuthRange(this._solarSegments);
     }
     this._currentMinute = currentMinute;
@@ -906,20 +1016,31 @@ class HorizonProfileCard extends HTMLElement {
   render() {
     const style = document.createElement("style");
     style.textContent = `
-      :host { display: block; }
-      ha-card { padding: 16px; }
-      h2 { color: var(--primary-text-color); font-size: 1.2em; font-weight: 500; margin: 0 0 8px; }
+      :host {
+        display: block;
+        --title-font-size: ${this._fontSizes.title}px;
+        --body-font-size: ${this._fontSizes.body}px;
+        --chart-font-size: ${this._fontSizes.chart}px;
+      }
+      ha-card { font-size: var(--body-font-size); padding: 16px; }
+      h2 { color: var(--primary-text-color); font-size: var(--title-font-size); font-weight: 500; margin: 0 0 8px; }
       svg { display: block; height: auto; overflow: visible; width: 100%; }
       .grid { stroke: var(--divider-color, #888); stroke-dasharray: 2 4; stroke-width: 1; }
-      .label { fill: var(--secondary-text-color, #666); font: 12px sans-serif; }
+      .label { fill: var(--secondary-text-color, #666); font: var(--body-font-size) sans-serif; }
       .profile { fill: none; stroke-linecap: round; stroke-linejoin: round; }
       .sun-path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
       .current-sun { stroke: var(--card-background-color, #fff); stroke-width: 2; }
-      .empty { fill: var(--secondary-text-color, #666); font: 14px sans-serif; }
-      .status { color: var(--secondary-text-color, #666); font: 14px sans-serif; }
-      .sun-event-label { fill: var(--primary-text-color, #222); font: 600 16px sans-serif; paint-order: stroke; stroke: var(--card-background-color, #fff); stroke-linejoin: round; stroke-width: 3px; }
+      .empty { fill: var(--secondary-text-color, #666); font: var(--chart-font-size) sans-serif; }
+      .status { color: var(--secondary-text-color, #666); font: var(--body-font-size) sans-serif; }
+      .sun-event-label { fill: var(--primary-text-color, #222); font-family: inherit; font-size: var(--body-font-size); font-weight: inherit; paint-order: stroke; stroke: var(--card-background-color, #fff); stroke-linejoin: round; stroke-width: 3px; }
+      .compass-direction { fill: var(--secondary-text-color, #666); font-family: inherit; font-size: var(--body-font-size); }
+      .solar-times { height: 32px; position: relative; }
+      .solar-time { align-items: center; color: var(--primary-text-color); display: inline-flex; font-size: var(--body-font-size); font-variant-numeric: tabular-nums; gap: 6px; left: 0; position: absolute; transform: translateX(-50%); white-space: nowrap; }
+      .solar-time ha-icon { --mdc-icon-size: 1.35em; color: var(--sun-event-color, #ff9800); }
+      .sunrise-time { --sun-event-color: #ffb300; }
+      .sunset-time { --sun-event-color: #ff7043; }
       .time-controls { align-items: end; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
-      .time-controls label { color: var(--secondary-text-color, #666); display: grid; font-size: 12px; gap: 4px; }
+      .time-controls label { color: var(--secondary-text-color, #666); display: grid; font-size: var(--body-font-size); gap: 4px; }
       .time-controls input { background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #888); border-radius: 4px; color: var(--primary-text-color); font: inherit; padding: 6px; }
       .time-controls button { background: var(--secondary-background-color, #eee); border: 0; border-radius: 4px; color: var(--primary-text-color); cursor: pointer; font: inherit; min-height: 34px; padding: 6px 12px; }
     `;
@@ -939,6 +1060,9 @@ class HorizonProfileCard extends HTMLElement {
     }
     if (this._points) {
       card.append(this.createChart());
+      if (this._astronomicalSunEvents && this._astronomicalSunEvents.length) {
+        card.append(this.createSolarTimes());
+      }
     } else {
       const status = document.createElement("p");
       status.className = "status";
@@ -973,9 +1097,51 @@ class HorizonProfileCard extends HTMLElement {
     return controls;
   }
 
+  createSolarTimes() {
+    const times = document.createElement("div");
+    times.className = "solar-times";
+    times.setAttribute("aria-label", "Astronomical sunrise and sunset times");
+    const range = this._azimuthRange || getAzimuthRange(this._solarSegments || []);
+    const width = 720;
+    const plot = { left: 24, right: 700 };
+
+    this._astronomicalSunEvents.forEach((event) => {
+      const azimuth = unwrapAzimuth(event.azimuth, range);
+      if (azimuth === null) return;
+      const item = document.createElement("span");
+      item.className = `solar-time ${event.type}-time`;
+      const x =
+        plot.left +
+        ((azimuth - range.min) / (range.max - range.min)) *
+          (plot.right - plot.left);
+      item.style.left = `${(x / width) * 100}%`;
+      item.setAttribute(
+        "aria-label",
+        `${event.type === "sunrise" ? "Sunrise" : "Sunset"} ${formatSunEventTime(
+          event.timestamp,
+          getTimeZone(this._hass),
+        )}`,
+      );
+
+      const icon = document.createElement("ha-icon");
+      icon.setAttribute(
+        "icon",
+        event.type === "sunrise" ? "mdi:weather-sunset-up" : "mdi:weather-sunset-down",
+      );
+      icon.setAttribute("aria-hidden", "true");
+
+      const time = document.createElement("span");
+      time.textContent = formatSunEventTime(event.timestamp, getTimeZone(this._hass));
+      item.append(icon, time);
+      times.append(item);
+    });
+
+    return times;
+  }
+
   createChart() {
     const width = 720;
-    const height = 340;
+    const height = 360;
     const plot = { left: 24, right: 700, top: 24, bottom: 300 };
     const range = this._azimuthRange || getAzimuthRange(this._solarSegments || []);
     const points = clipToAzimuthRange(this._points, range.min, range.max);
@@ -1009,6 +1175,17 @@ class HorizonProfileCard extends HTMLElement {
         svgElement("line", { x1: tickX, y1: plot.top, x2: tickX, y2: plot.bottom, class: "grid" }),
       );
     }
+
+    getCompassDirections(range).forEach((direction) => {
+      const label = svgElement("text", {
+        x: x(direction.azimuth),
+        y: plot.bottom + 20,
+        class: "compass-direction",
+        "text-anchor": "middle",
+      });
+      label.textContent = direction.label;
+      svg.append(label);
+    });
 
     if (points.length > 1) {
       const fillPath = [
@@ -1115,7 +1292,7 @@ class HorizonProfileCard extends HTMLElement {
       const eventX = x(event.azimuth);
       const label = svgElement("text", {
         x: eventX,
-        y: Math.min(height - 8, zeroLine + 18),
+        y: plot.bottom + 46,
         class: "sun-event-label",
         "text-anchor": "middle",
       });
