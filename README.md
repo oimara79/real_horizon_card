@@ -30,13 +30,9 @@ title: Horizon
 entity: sensor.horizon_profile
 ```
 
-Install the companion integration once:
+### Optional terrain integration
 
-1. Copy `custom_components/horizon_profile` into `config/custom_components/horizon_profile`.
-2. Restart Home Assistant.
-3. Go to **Settings → Devices & services → Add integration**, search for **Horizon Profile**, and add it.
-
-On its first setup, the integration generates the profile using Home Assistant's configured coordinates and a default 0.2° azimuth step (1,800 measurements around the horizon), then saves it in Home Assistant's persistent `.storage` directory. Later restarts and dashboard reloads read the saved profile rather than downloading Copernicus data again. If the Home Assistant coordinates or generator settings change, the integration regenerates the profile on its next setup. It uses Home Assistant's managed Python dependencies (`numpy`, `scipy`, and `pyproj`) and needs internet access to fetch the public Copernicus DEM tiles the first time. The bundled `horizon.py` reads the GeoTIFF tiles directly and does not require Rasterio or GDAL.
+The [Horizon Profile integration](https://github.com/oimara79/real_horizon_integration) provides a generated profile using Copernicus terrain data. Install it through HACS as a custom **Integration** repository, or follow its manual installation instructions. After restarting Home Assistant, go to **Settings → Devices & services → Add integration**, search for **Horizon Profile**, and add it.
 
 When `csv` is present in the card YAML, that data takes precedence over the generated profile and the `entity` option is ignored. You do not need to install the integration for a card with inline CSV.
 
